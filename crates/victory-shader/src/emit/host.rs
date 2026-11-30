@@ -62,8 +62,65 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
+/// The graphics card runs use: the first hardware adapter whose name holds
+/// `VICTORY_ADAPTER` (any case); else, of the cards with memory of their own
+/// (2 GB or more), the first in Windows' order that a monitor is plugged into;
+/// else the hardware adapter with the most memory of its own. Windows' first
+/// adapter is often an integrated GPU (a monitor on the board's outputs, a
+/// laptop), and a device made with no adapter named runs there. A PC with two
+/// cards plays on the one its monitor is on (v2026.11.27.8 took the one with
+/// the most memory: an RTX 5060 Ti 16 GB beside the RTX 5070 the monitor was
+/// on, every frame then sent across to the 5070). A laptop's card without
+/// outputs of its own is still taken over the integrated GPU. The warm-up,
+/// the game's device and DLSS take the same card, so the driver's saved
+/// pipelines are the card's that plays.
+/// None: no hardware adapter (the default device is made then).
+pub fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
+    // SAFETY: plain DXGI queries.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut all = Vec::new();
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let monitor = adapter.EnumOutputs(0).is_ok();
+            all.push((adapter, String::from_utf16_lossy(&desc.Description[..len]), desc.DedicatedVideoMemory as u64, monitor));
+        }
+        pick_adapter(all, std::env::var("VICTORY_ADAPTER").ok().as_deref())
+    }
+}
+
+/// Own memory from which a card counts as one of its own, not an integrated GPU.
+const CARD_MEMORY: u64 = 2 << 30;
+
+/// The adapter `hardware_adapter` takes from (adapter, name, own memory,
+/// whether a monitor is plugged into it).
+fn pick_adapter<A>(all: Vec<(A, String, u64, bool)>, named: Option<&str>) -> Option<(A, String, u64)> {
+    let named = named.map(str::trim).filter(|n| !n.is_empty()).map(str::to_lowercase);
+    let mut shown: Option<(A, String, u64)> = None;
+    let mut best: Option<(A, String, u64)> = None;
+    for (adapter, name, own, monitor) in all {
+        if let Some(n) = &named
+            && name.to_lowercase().contains(n.as_str())
+        {
+            return Some((adapter, name, own));
+        }
+        if monitor && own >= CARD_MEMORY && shown.is_none() {
+            shown = Some((adapter, name, own));
+        } else if best.as_ref().is_none_or(|b| own > b.2) {
+            best = Some((adapter, name, own));
+        }
+    }
+    shown.or(best)
+}
+
 impl Host {
-    /// The default adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
+    /// The card `hardware_adapter` takes (else the default adapter), or WARP
+    /// with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
         let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
@@ -85,7 +142,12 @@ impl Host {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                if let Some((adapter, ..)) = hardware_adapter() {
+                    let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device);
+                }
+                if device.is_none() {
+                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                }
                 // A machine without a graphics card gives the software
                 // adapter as its default device (a hosted test runner,
                 // whose first adapter is a display stub that cannot make a
