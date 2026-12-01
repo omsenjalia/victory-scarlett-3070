@@ -1,5 +1,40 @@
 # victory-scarlett-3070, merged build
 
+## Ported from `Op-lite/victory-scarlett` at `6bdbc030` (2026-12-01)
+
+The engine code is now the tree of the OP-lite build's own source (`6bdbc030`, 2026-11-29, "all adopted fixes
+on, ray tracing off"), merged onto this fork with `bc264a4` (2026-11-27) as the merge base. That brings in the
+two days of upstream work since our fork point: 496 files, about 186k added lines, in `victory-gpu` (`host.rs`,
+`descriptor`, `draw`, `shadow`, `watch`, `queue`, `resource`), `victory-shader` (`lower`, `lds`, `bitcode/opt`,
+`wave64`), `victory-hle` (`gameinput`, `xmem`, `dstorage`, `mapdefer`, new `mkd`/pad sources), `victory-loader`
+(`heap_sites`, `keyboard_events`, `descriptor_sites`) and `apps/victory` (`play.rs`, `heap_budget.rs`).
+
+Our 16 commits stayed where they still apply. Most of our work upstream had already taken in its own form, so
+the merge keeps upstream's version: copy-beside/store-beside, the render-target settle, the ambient/reflection
+stand-in, mouse capture, heap sync at submit, fresh open, port constants, `VICTORY_LEAVE_OUT` and the water
+light, section pages, the defrag programme and `-AutoA`. Upstream's `streamline.rs`/`streamline/fsr.rs` are
+supersets of our frame-generation port (the same switches plus `VICTORY_FRAMEGEN_REARM`,
+`VICTORY_FSR_STREAMLINE_PRESENT`, `VICTORY_MFG_UNLOCKER_DLL`, `VICTORY_FG_RECT`, `VICTORY_MOVIE_GATE`).
+
+Kept from this fork, because upstream has no equivalent:
+- `crates/victory-loader/src/watchdog.rs`: `VICTORY_NO_WATCHDOG=1` disarms the title's own 30 s watchdog.
+- The read-back and texture write-back lines in `land.rs`'s frame report.
+
+Superseded upstream, so removed here (our version is in the history at `b7008e7`):
+- `tiled.rs` / `VICTORY_TILED` → upstream's `tiles.rs`, levels on demand.
+- `VICTORY_TEXTURE_MIP_DROP` → upstream's held levels (`VICTORY_HELD_LEVELS`, on by default) do this.
+- `VICTORY_GPU_BACK_MAX_KB` → upstream's `VICTORY_BACK_LAZY`, `VICTORY_WC_NO_BACK` copy-back rules.
+- The integer-target blend fix in `pipeline/host.rs` → upstream's `host_blend`.
+- The BC7 rotation fix and the lighting stand-in → upstream's own `bcpack.rs` and `ambient.rs`.
+
+So the launcher's `-MipDrop` and the `VICTORY_TEXTURE_MIP_DROP`/`VICTORY_GPU_BACK_MAX_KB` lines are now
+no-ops; leave them or drop them. Upstream's docs (`docs/dlss.md`, `docs/troubleshooting.md`,
+`docs/crash-addresses.md`, `docs/windows-memory.md`, `docs/upscaler-validation.md` and the rest) and `AGENTS.md`
+come with the merge; `tools/` keeps our own notes.
+
+Checked: `cargo check --workspace` is clean. This machine has no MSVC build tools, so the check ran on the GNU
+target and no executable was linked or run; build with your usual `cargo build --release -p victory`.
+
 [Yaekai/victory-scarlett-3070](https://github.com/Yaekai/victory-scarlett-3070) (`b4e351c`) with the copy-path
 changes of our scarlett build merged in, and our measured settings as the launcher's defaults. Install and run
 exactly as the 3070 fork (see "Build and Run" below): same commands, same `scripts\play-3070.ps1`.
@@ -23,7 +58,8 @@ Code:
   (`VICTORY_AMBIENT_SPECULAR`, on in the launcher) and the BC7 rotation fix in the texture decoder.
   `VICTORY_AMBIENT_LEFTOVER=0` gives the 3070 fork's lighting line back (if skin turns magenta).
 
-Launcher defaults changed in `scripts\play-3070.ps1`:
+Launcher defaults changed in `scripts\play-3070.ps1` (see the port section above for the switches upstream
+has since replaced):
 - `VICTORY_REFRESH_ONCE=0` (with 1: stretched meshes and corrupted posters).
 - `VICTORY_LEAVE_OUT` also names `5dc3b25986622949` and `6f225b641c5b0708`, the water's two tiled light programs,
   which leave dark tiles and black foam on open water on NVIDIA cards (found in trustno1-coder/VIctory-NVIDIA

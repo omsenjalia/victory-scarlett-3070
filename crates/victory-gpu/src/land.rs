@@ -29,7 +29,7 @@
 //! [`crate::watch::landed_beside`] notes the blocks written afterwards, so
 //! that the next refresh takes them as before.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 /// The unit pieces are cut in (of title memory), and the guards' blocks.
@@ -57,7 +57,7 @@ fn threads() -> usize {
 }
 
 /// Whether views of the title's pages are written through one of ours.
-fn beside_on() -> bool {
+pub(super) fn beside_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BESIDE").is_none_or(|v| v != "0"))
 }
@@ -152,6 +152,9 @@ pub(crate) fn spent(which: usize, from: std::time::Instant) -> std::time::Instan
 
 /// For the frame-rate line: where landing went, per frame.
 pub(crate) fn log(frames: f64) {
+    reads::log(frames);
+    touch::log(frames);
+    leave::log(frames);
     let t: Vec<f64> = TAKEN.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if t[0] > 0.0 {
         tracing::info!(
@@ -238,6 +241,8 @@ struct Pool {
     state: Mutex<State>,
     more: Condvar,
     idle: Condvar,
+    /// Lock-free index of the next work item in the current batch.
+    next: AtomicUsize,
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
@@ -246,7 +251,6 @@ struct Pool {
 struct State {
     /// What to do with each number below `count`.
     work: Option<Work>,
-    next: usize,
     count: usize,
     /// Helpers inside a call.
     running: usize,
@@ -267,9 +271,10 @@ impl Pool {
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false }),
+            state: Mutex::new(State { work: None, count: 0, running: 0, panicked: false }),
             more: Condvar::new(),
             idle: Condvar::new(),
+            next: AtomicUsize::new(0),
             turn: Mutex::new(()),
             threads,
         }));
@@ -288,22 +293,41 @@ impl Pool {
     }
 
     fn help(&self) {
+        // (The thread that calls `each` waits for this one's share.)
+        let mut priority = crate::cores::Priority::new();
         let mut state = self.state();
         loop {
-            let Some((work, i)) = take(&mut state) else {
+            let Some(work) = state.work else {
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
+            let count = state.count;
+            if self.next.load(Ordering::Relaxed) >= count {
+                state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
             state.running += 1;
             drop(state);
-            let working = crate::timeline::span("a landing's job");
-            // SAFETY: counted in `running`, so `each` has not returned.
-            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
-            working.end();
+            let mut panicked = false;
+            loop {
+                let i = self.next.fetch_add(1, Ordering::Relaxed);
+                if i >= count {
+                    break;
+                }
+                let working = crate::timeline::span("a landing's job");
+                // SAFETY: counted in `running`, so `each` has not returned.
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
+                working.end();
+                if ran.is_err() {
+                    panicked = true;
+                    break;
+                }
+            }
+            priority.keep();
             state = self.state();
             state.running -= 1;
-            state.panicked |= ran.is_err();
-            if state.running == 0 {
+            state.panicked |= panicked;
+            if state.running == 0 && state.work.is_none() {
                 self.idle.notify_all();
             }
         }
@@ -322,7 +346,8 @@ impl Pool {
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
         let mut state = self.state();
-        (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
+        self.next.store(0, Ordering::Release);
+        (state.work, state.count, state.panicked) = (Some(work), count, false);
         drop(state);
         if count > self.threads {
             self.more.notify_all();
@@ -331,13 +356,26 @@ impl Pool {
         }
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             loop {
-                let Some((_, i)) = take(&mut self.state()) else { break };
+                let i = self.next.fetch_add(1, Ordering::Relaxed);
+                if i >= count {
+                    break;
+                }
                 f(i);
             }
         }));
-        let mut state = self.state();
         // (After a panic here: nothing more is begun.)
+        self.next.store(count, Ordering::Relaxed);
+        let mut state = self.state();
         state.work = None;
+        // Awake a little while for the helpers' last calls, if that is asked
+        // for (`crate::shadow::wait_spin`): no helper can begin another now,
+        // so `running` only falls; the wait below is the one that counts.
+        let most = crate::shadow::wait_spin();
+        if most > 0 && state.running > 0 {
+            drop(state);
+            crate::shadow::spin_for(most, || self.state.try_lock().is_ok_and(|state| state.running == 0));
+            state = self.state();
+        }
         while state.running > 0 {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
         }
@@ -348,16 +386,6 @@ impl Pool {
         }
         assert!(!panicked, "a job of landing panicked");
     }
-}
-
-/// The next number of the batch, if there is one.
-fn take(state: &mut State) -> Option<(Work, usize)> {
-    let work = state.work?;
-    if state.next >= state.count {
-        return None;
-    }
-    state.next += 1;
-    Some((work, state.next - 1))
 }
 
 /// [`Pool::each`] on the threads kept for landing.
@@ -607,6 +635,7 @@ pub(crate) unsafe fn piece(
 ///
 /// # Safety
 /// [`piece`]'s.
+#[allow(clippy::too_many_arguments)]
 unsafe fn piece_at(
     title: usize,
     now: *const u8,
@@ -630,6 +659,7 @@ unsafe fn piece_at(
     count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
     // The pages that differ, before any is written: none, and the guard
     // stays; else it is opened once for the piece.
+    let reading_held = reading.is_some();
     let mut differing = [true; BLOCK / PAGE + 1];
     let mut direct_span = (0usize, 0usize);
     let base = title / PAGE;
@@ -649,14 +679,30 @@ unsafe fn piece_at(
         let last = differing.iter().rposition(|&d| d).unwrap_or(first);
         let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
         let opening = std::time::Instant::now();
+        if reads::on() {
+            reads::again(from, to - from);
+        }
+        // (`VICTORY_BACK_ON_TOUCH`) Kept pages there go in first: this merge
+        // reads and writes title memory by its own address.
+        touch::release(from, to - from, touch::Why::Landing);
         crate::watch::landing(from, to - from);
         direct_span = (from, to);
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);
+    // (`VICTORY_BACK_ON_TOUCH`) Put through our view while no mapping change
+    // can come: what would be stored is kept until the CPU touches the page.
+    let mut keeping = match beside {
+        Some(ours) if reading_held => touch::begin(title, end, Some(ours), copy as usize, parts),
+        Some(_) => touch::begin(title, end, None, copy as usize, parts),
+        None => None,
+    };
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
     let mut span: Option<(usize, usize)> = None;
+    // Through the title's own address: the parts that changed
+    // (`VICTORY_LAND_READS`).
+    let mut apart: Vec<(usize, usize)> = Vec::new();
     for_pages(title, parts, |from, n| {
         pages += 1;
         if !differing[(title + from) / PAGE - base] {
@@ -665,7 +711,12 @@ unsafe fn piece_at(
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own.
         let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };
-        let mut done = merge(take && beside.is_some());
+        // SAFETY: the caller's; `into` is our view here.
+        let kept = keeping.as_mut().and_then(|k| unsafe { k.part(title + from, into + from, now.add(from), held.add(from), n) });
+        let mut done = match kept {
+            Some(done) => done,
+            None => merge(take && beside.is_some()),
+        };
         if !done.there && beside.is_none() {
             // Away only while the runtime changes a mapping beside it: the
             // rest of it when that is done. What is still not there then is
@@ -697,9 +748,15 @@ unsafe fn piece_at(
                 }
                 let s = span.get_or_insert((title + from, title + from + n));
                 s.1 = title + from + n;
+            } else if reads::on() {
+                apart.push((title + from, n));
             }
         }
     });
+    // The pages kept anew are made no-access before anything is noted.
+    if let Some(k) = keeping {
+        k.finish();
+    }
     // (Coder J, `VICTORY_KNOWN_WRITES`) Put straight into title memory: noted
     // again now the bytes are in (`watch::landing` above notes before them).
     if direct_span.0 < direct_span.1 {
@@ -711,6 +768,9 @@ unsafe fn piece_at(
         // block then has two.
         let through = if missing == 0 { copy } else { std::ptr::null() };
         notes.landed.push((title / BLOCK, through));
+    }
+    if !apart.is_empty() {
+        reads::watch(&apart);
     }
     count(stat::NEW_PIECES, u64::from(new_pages > 0));
     count(stat::PAGES, pages);
@@ -736,5 +796,8 @@ fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, us
     }
 }
 
+pub(crate) mod leave;
+mod reads;
+pub(crate) mod touch;
 #[cfg(test)]
 mod tests;

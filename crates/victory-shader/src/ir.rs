@@ -29,8 +29,13 @@ use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 pub enum Reg {
     S(u8),
     Scc,
-    V(u8),
+    /// VGPRs 0-255 by machine words, past those through a rewrite's VGPR base
+    /// (`gfx10::Instruction::vgpr_base`), up to [`MAX_VGPRS`].
+    V(u16),
 }
+
+/// The VGPRs the IR can name.
+pub const MAX_VGPRS: u16 = 512;
 
 pub const VCC: u8 = 106;
 pub const M0: u8 = 124;
@@ -131,6 +136,15 @@ impl Inst {
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
+    // A folded program's VGPR bases (`crate::fold`)
+    let bases = crate::fold::vgpr_bases(code);
+    if !bases.is_empty() {
+        for inst in &mut list {
+            if let Ok(k) = bases.binary_search_by_key(&inst.offset, |b| b.0) {
+                inst.vgpr_base = bases[k].1;
+            }
+        }
+    }
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
 
@@ -275,7 +289,7 @@ fn unspill(
     vgprs: u16,
 ) -> Vec<(usize, u8, u8)> {
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
-    fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
+    fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u16, u8, u32)> {
         let Fields::Valu(v) = fields else { return None };
         if v.abs != 0 || v.neg != 0 || v.opsel != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some() || v.dpp.is_some() {
             return None;
@@ -296,10 +310,10 @@ fn unspill(
     }
     // VGPRs used by parking alone, the scalar codes the program uses, and
     // per instruction the scalar codes it writes.
-    let mut stores = [false; 256];
-    let mut other: [Option<usize>; 256] = [None; 256]; // the last such use
-    let mut used = [false; 128];
-    let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
+    let mut stores = [false; MAX_VGPRS as usize];
+    let mut other: [Option<usize>; MAX_VGPRS as usize] = [None; MAX_VGPRS as usize]; // the last such use
+    let mut used = [false; 256];
+    let mut parks: Vec<Option<(bool, u16, u8, u32)>> = Vec::with_capacity(list.len());
     let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     for inst in list.iter() {
@@ -345,9 +359,9 @@ fn unspill(
         read.push(from);
     }
     let leader = |i: usize| leaders.binary_search(&list[i].offset).is_ok();
-    for reg in 0..256 {
+    for reg in 0..MAX_VGPRS as usize {
         let Some(last) = other[reg] else { continue };
-        let of = |p: &Option<(bool, u8, u8, u32)>| p.filter(|p| usize::from(p.1) == reg);
+        let of = |p: &Option<(bool, u16, u8, u32)>| p.filter(|p| usize::from(p.1) == reg);
         let first = parks.iter().position(|p| of(p).is_some_and(|p| p.0));
         let late = first.is_some_and(|first| {
             let end = parks.iter().rposition(|p| of(p).is_some()).unwrap_or(first);
@@ -422,7 +436,7 @@ fn unspill(
     };
     // The store each parking instruction uses, and what the stores are lanes
     // of: one per (VGPR, lane), or (`split`) one per life of it.
-    let stores_of = |split: bool| -> (Vec<usize>, Vec<(u8, u32)>) {
+    let stores_of = |split: bool| -> (Vec<usize>, Vec<(u16, u32)>) {
         let slot = |i: usize| parks[i].map(|p| (p.1, p.3));
         // Instructions of one store, by the first of them.
         let mut first: Vec<usize> = (0..list.len()).collect();
@@ -470,14 +484,14 @@ fn unspill(
                 first[i] = root(&mut first, i);
             }
         } else {
-            let mut of: HashMap<(u8, u32), usize> = HashMap::new();
+            let mut of: HashMap<(u16, u32), usize> = HashMap::new();
             for i in 0..list.len() {
                 if let Some(s) = slot(i) {
                     first[i] = *of.entry(s).or_insert(i);
                 }
             }
         }
-        let mut stores: Vec<((u8, u32), usize)> = (0..list.len())
+        let mut stores: Vec<((u16, u32), usize)> = (0..list.len())
             .filter(|&i| first[i] == i)
             .filter_map(|i| Some((slot(i)?, i)))
             .collect();
@@ -913,6 +927,42 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     Some(rename(blocks, p.wave64, p.vgprs))
 }
 
+/// (foxhound 454ffea) `VICTORY_SKIP_STALLS=1` (default off here; part of the translation, the
+/// shader cache keys on it): [`without_skips`] keeps a skip whose region holds a loop that never
+/// ends once no lane is left in it (see `stalls` there).
+pub(crate) fn skip_stalls() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SKIP_STALLS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_STALLS").is_some_and(|v| v == "1"))
+}
+
+/// Skips [`skip_stalls`] kept, over every program translated in this process.
+pub static SKIPS_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`skip_stalls`], for its thread only.
+    pub(crate) static TEST_SKIP_STALLS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`skip_stalls_upstream`], for its thread only.
+    pub(crate) static TEST_SKIP_STALLS_UPSTREAM: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// (Merge) `VICTORY_T1_SKIP_STALLS_UPSTREAM=1` (default off; part of the translation, the
+/// shader cache keys on it): [`without_skips`] keeps a skip by upstream's rule (#651, always on
+/// there): any reachable cycle of the region with no proven exit once no lane is left, VCC
+/// branches and every `v_cmp` followed too. It takes the place of [`skip_stalls`]' rule.
+pub(crate) fn skip_stalls_upstream() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SKIP_STALLS_UPSTREAM.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_T1_SKIP_STALLS_UPSTREAM").is_some_and(|v| v == "1"))
+}
+
 /// As [`without_early_outs`], and also without the branches that only skip a
 /// region when no lane is left for it: an `s_cbranch_execz` whose target is
 /// where the skipped code ends up anyway (`if (c) { ... }` with nothing
@@ -992,6 +1042,199 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         }
         v
     };
+    // Whether the region a skip of `b` leaves out (`inside`, from `first` to `target`) holds a
+    // loop that never ends once no lane of the wave is left in it. The console never runs the
+    // region so; without the skip the lanes do, and a loop that finds its end in a block
+    // behind an inner `s_cbranch_execz` (the compare's SCC; on the way around that block SCC is
+    // the inner mask operation's "no lane") turns for ever. The lowering's bound on a loop's
+    // turns then ends the program before what follows the region. Such a skip stays: taken
+    // wave-wide ([`crate::emit`]'s `widen`) it is the console's.
+    // (foxhound 454ffea; `VICTORY_SKIP_STALLS=1`, default off here.)
+    // Seen in `water_shading:CS_TransmissionVolumetrics_Tiled` (the game, build 1.0.2.1, capture
+    // water4, RTX 4070 SUPER): the skip at 0x2da8 around the loop at 0x2e60, which writes the
+    // slices up to the tile's farthest and compares its counter behind the skip at 0x2e6c. A
+    // tile none of whose lanes took the long path ended at the bound and its 64 pixels got no
+    // output: 59 of 3,364 water tiles in one frame, most along the horizon, other ones each
+    // frame (dark tiles that flicker).
+    // Followed here: what is known with EXEC empty where the region starts (masks saved from
+    // it and narrowed from it are empty, SCC of such a narrowing is clear), along the branches
+    // that decides; a chain of decided branches that comes back to where it was, knowing the
+    // same, never ends.
+    // (Merge: with `VICTORY_T1_SKIP_STALLS_UPSTREAM=1` instead upstream's #651 rule: if a
+    // reachable path can cycle without a proven exit, keep the original guard; VCC branches
+    // and every `v_cmp` with EXEC empty are followed too. A scalar loop may read the old
+    // contents of an inactive vector lane and run as far as the watchdog even if some other
+    // value would have ended it promptly.)
+    let stalls = |b: usize, target: usize, first: usize, inside: &[bool]| -> bool {
+        use std::collections::{BTreeMap, BTreeSet};
+        // (dwords known to hold no lane, SCC values known)
+        type Facts = (BTreeSet<Value>, BTreeMap<Value, bool>);
+        // (block, the block come from, what is known on the way in)
+        type State = (usize, usize, Facts);
+        let exec = |r: &(Reg, Value)| matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1);
+        // (`upstream`: the rule of upstream #651, `VICTORY_T1_SKIP_STALLS_UPSTREAM=1`)
+        let upstream = skip_stalls_upstream();
+        let empty_mask = |inst: &Inst, facts: &Facts, low: u8| {
+            let mut dwords = inst.reads.iter().filter(|r| matches!(r.0, Reg::S(c) if c == low || c == low + 1)).peekable();
+            dwords.peek().is_some() && dwords.all(|r| facts.0.contains(&r.1))
+        };
+        let Some(branch) = p.blocks[b].insts.last() else {
+            return false;
+        };
+        let mut facts: Facts = Default::default();
+        facts.0.extend(branch.reads.iter().filter(|r| exec(r)).map(|r| r.1));
+        if facts.0.is_empty() {
+            return false;
+        }
+        // The states after (block, from, facts): one if the block's exit is decided (none if
+        // it leaves the region), else each way on.
+        let step = |(x, from, mut facts): State| -> (bool, Vec<State>) {
+            let block = &p.blocks[x];
+            let at = block.preds.iter().position(|&q| q == from);
+            let merged: Vec<(Value, bool, Option<bool>)> = block
+                .phis
+                .iter()
+                .map(|phi| match at.and_then(|at| phi.args.get(at)) {
+                    Some(a) => (phi.value, facts.0.contains(a), facts.1.get(a).copied()),
+                    None => (phi.value, false, None),
+                })
+                .collect();
+            let set = |facts: &mut Facts, v: Value, empty: bool, scc: Option<bool>| {
+                if empty {
+                    facts.0.insert(v);
+                } else {
+                    facts.0.remove(&v);
+                }
+                match scc {
+                    Some(s) => {
+                        facts.1.insert(v, s);
+                    }
+                    None => {
+                        facts.1.remove(&v);
+                    }
+                }
+            };
+            for (v, empty, scc) in merged {
+                set(&mut facts, v, empty, scc);
+            }
+            for inst in &block.insts {
+                let name = inst.name();
+                let none = empty_mask(inst, &facts, EXEC);
+                let mut empty = vec![false; inst.writes.len()];
+                let mut scc = None;
+                if matches!(name, "s_mov_b32" | "s_mov_b64")
+                    && inst.reads.len() == inst.writes.len()
+                    && inst.reads.iter().chain(&inst.writes).all(|r| matches!(r.0, Reg::S(_)))
+                {
+                    for (e, r) in empty.iter_mut().zip(&inst.reads) {
+                        *e = facts.0.contains(&r.1);
+                    }
+                } else if none && name.contains("saveexec") {
+                    // (the old EXEC is saved; `and` and `andn1` keep lanes of it only)
+                    let narrows = name.starts_with("s_and_saveexec") || name.starts_with("s_andn1_saveexec");
+                    for (e, w) in empty.iter_mut().zip(&inst.writes) {
+                        *e = match w.0 {
+                            Reg::S(_) if exec(w) => narrows,
+                            Reg::S(_) => true,
+                            _ => false,
+                        };
+                    }
+                    scc = narrows.then_some(false);
+                } else if none && name.starts_with(if upstream { "v_cmp" } else { "v_cmpx" }) {
+                    // (upstream: a vector comparison with empty EXEC produces an empty result mask)
+                    empty.fill(true);
+                }
+                for (e, w) in empty.into_iter().zip(&inst.writes) {
+                    set(&mut facts, w.1, e, if w.0 == Reg::Scc { scc } else { None });
+                }
+            }
+            let on = |t: usize, facts: Facts| (t != target && inside[t]).then_some((t, x, facts));
+            match block.exit {
+                Exit::Jump(t) => (true, on(t, facts).into_iter().collect()),
+                Exit::Branch { taken, not_taken } => {
+                    let decided = block.insts.last().and_then(|last| match last.name() {
+                        "s_cbranch_execz" => empty_mask(last, &facts, EXEC).then_some(taken),
+                        "s_cbranch_execnz" => empty_mask(last, &facts, EXEC).then_some(not_taken),
+                        "s_cbranch_vccz" if upstream => empty_mask(last, &facts, VCC).then_some(taken),
+                        "s_cbranch_vccnz" if upstream => empty_mask(last, &facts, VCC).then_some(not_taken),
+                        name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => last
+                            .read(Reg::Scc)
+                            .and_then(|v| facts.1.get(&v))
+                            .map(|&s| if s == (name == "s_cbranch_scc1") { taken } else { not_taken }),
+                        _ => None,
+                    });
+                    match decided {
+                        Some(t) => (true, on(t, facts).into_iter().collect()),
+                        None => (
+                            false,
+                            on(taken, facts.clone()).into_iter().chain(on(not_taken, facts)).collect(),
+                        ),
+                    }
+                }
+                Exit::End | Exit::Indirect => (false, Vec::new()),
+            }
+        };
+        if upstream {
+            // (upstream #651) Any reachable cycle without a proven exit stalls; so does running
+            // out of the budget.
+            let mut visiting = HashSet::new();
+            let mut finished = HashSet::new();
+            let mut work = vec![(false, (first, b, facts))];
+            let mut budget = 20_000u32;
+            while let Some((leaving, state)) = work.pop() {
+                if leaving {
+                    visiting.remove(&state);
+                    finished.insert(state);
+                    continue;
+                }
+                if finished.contains(&state) {
+                    continue;
+                }
+                if budget == 0 || !visiting.insert(state.clone()) {
+                    return true;
+                }
+                budget -= 1;
+                let (_, next) = step(state.clone());
+                work.push((true, state));
+                work.extend(next.into_iter().map(|s| (false, s)));
+            }
+            return false;
+        }
+        let mut seen: HashSet<State> = HashSet::new();
+        let mut work = vec![(first, b, facts)];
+        // (states followed in all; past that the region is taken not to stall, as before)
+        let mut budget = 20_000u32;
+        while let Some(start) = work.pop() {
+            if !seen.insert(start.clone()) {
+                continue;
+            }
+            let mut chain = vec![start.clone()];
+            let mut at = start;
+            loop {
+                budget -= 1;
+                if budget == 0 {
+                    return false;
+                }
+                let (decided, next) = step(at);
+                if !decided {
+                    work.extend(next);
+                    break;
+                }
+                let Some(next) = next.into_iter().next() else {
+                    break;
+                };
+                if chain.contains(&next) {
+                    return true;
+                }
+                if !seen.insert(next.clone()) {
+                    break;
+                }
+                chain.push(next.clone());
+                at = next;
+            }
+        }
+        false
+    };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
         let mut inside = vec![false; n];
@@ -1040,6 +1283,16 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         if !deep && join.preds.iter().any(|&q| q != b && !inside[q]) {
             return None;
         }
+        if (skip_stalls() || skip_stalls_upstream()) && stalls(b, target, first, &inside) {
+            SKIPS_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                eprintln!(
+                    "WAVE64-SKIP kept at {:#x}: a loop behind it does not end with no lane left",
+                    p.blocks[target].offset.min(p.blocks[first].offset)
+                );
+            }
+            return None;
+        }
         Some(inside)
     };
     let mut blocks = p.blocks.clone();
@@ -1071,7 +1324,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
 /// Placeholder before renaming.
 const NONE: Value = Value(u32::MAX);
 /// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255.
-const REGS: usize = 256 + 1 + 256;
+const REGS: usize = 256 + 1 + MAX_VGPRS as usize;
 type RegSet = [u64; REGS.div_ceil(64)];
 
 fn index(reg: Reg) -> usize {
@@ -1086,7 +1339,7 @@ fn reg_at(i: usize) -> Reg {
     match i {
         0..256 => Reg::S(i as u8),
         256 => Reg::Scc,
-        _ => Reg::V((i - 257) as u8),
+        _ => Reg::V((i - 257) as u16),
     }
 }
 
@@ -1100,11 +1353,23 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
     set[i / 64] >> (i % 64) & 1 != 0
 }
 
-/// In [`Reg`] order, which is also index order.
+/// In [`Reg`] order, which is also index order. Walks the set's words by
+/// their lowest bit, not every one of the `REGS` places: a set holds a few
+/// registers, and this runs twice a block (slatefield's change,
+/// Marvisak/VIctory#1833: `ir::build` 4.5 % faster on programs of 12,000
+/// and 24,000 instructions). Only [`insert`] sets bits, so none lies past
+/// `REGS`; one there would end the walk.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
-    (0..REGS)
-        .filter(|&i| set[i / 64] >> (i % 64) & 1 != 0)
-        .map(reg_at)
+    let (mut word, mut bits) = (0, set[0]);
+    std::iter::from_fn(move || loop {
+        if bits != 0 {
+            let at = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            return (at < REGS).then(|| reg_at(at));
+        }
+        word += 1;
+        bits = *set.get(word)?;
+    })
 }
 
 /// `outs` is sorted by register, and holds every register live out.
@@ -1486,6 +1751,13 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
         .map_or_else(Vec::new, |e| e.0)
 }
 
+/// The registers a decoded machine instruction reads and writes, one per
+/// dword (`None`: the IR drops it, or cannot express it).
+pub(crate) fn machine_effects(inst: &Instruction, wave64: bool, vgprs: u16) -> Option<(Vec<Reg>, Vec<Reg>)> {
+    let name = inst.name()?;
+    effects(inst, &inst.fields(wave64), name, 1 + u8::from(wave64), vgprs).ok().flatten()
+}
+
 /// Registers an instruction reads and writes, one per dword, or `None` if
 /// the IR drops it.
 fn effects(
@@ -1600,8 +1872,8 @@ fn effects(
             };
             // v[reg + M0] for any M0 that stays inside the program's VGPRs.
             let indexed = |op: &Operand, out: &mut Vec<Reg>| match *op {
-                Operand::Vector { reg, .. } if u16::from(reg) < vgprs => {
-                    out.extend((u16::from(reg)..vgprs).map(|r| Reg::V(r as u8)));
+                Operand::Vector { reg, .. } if reg < vgprs => {
+                    out.extend((reg..vgprs).map(Reg::V));
                     Ok(())
                 }
                 _ => Err(ShaderError::Isa {
@@ -1840,10 +2112,10 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
             out.extend((u16::from(code)..end).map(|c| Reg::S(c as u8)));
         }
         Operand::Vector { reg, dwords } => {
-            if u16::from(reg) + u16::from(dwords) > 256 {
+            if reg + u16::from(dwords) > MAX_VGPRS {
                 return Err(());
             }
-            out.extend((0..dwords).map(|i| Reg::V(reg + i)));
+            out.extend((0..dwords).map(|i| Reg::V(reg + u16::from(i))));
         }
         Operand::Const(251) => out.extend((0..lanes).map(|i| Reg::S(VCC + i))),
         Operand::Const(252) => out.extend((0..lanes).map(|i| Reg::S(EXEC + i))),
@@ -1860,9 +2132,66 @@ mod tests {
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
+    /// [`members`] gives what a test of every place gives, in the same order:
+    /// for no register, every one, and random sets of a few to many.
+    #[test]
+    fn a_live_set_walked_by_its_bits_is_every_place_tested() {
+        let every_place = |set: &RegSet| -> Vec<Reg> {
+            (0..REGS).filter(|&i| set[i / 64] >> (i % 64) & 1 != 0).map(reg_at).collect()
+        };
+        let mut sets = vec![[0u64; REGS.div_ceil(64)]];
+        let mut all = [0u64; REGS.div_ceil(64)];
+        for i in 0..REGS {
+            insert(&mut all, reg_at(i));
+        }
+        sets.push(all);
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        for count in [1, 2, 3, 7, 40, 300] {
+            for _ in 0..50 {
+                let mut set = [0u64; REGS.div_ceil(64)];
+                for _ in 0..count {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    insert(&mut set, reg_at(seed as usize % REGS));
+                }
+                sets.push(set);
+            }
+        }
+        // The places at the ends of words, and the first and last register.
+        for i in [0, 63, 64, 255, 256, 257, 319, 320, REGS - 1] {
+            let mut set = [0u64; REGS.div_ceil(64)];
+            insert(&mut set, reg_at(i));
+            sets.push(set);
+        }
+        for set in &sets {
+            assert_eq!(members(set).collect::<Vec<_>>(), every_place(set));
+        }
+        assert_eq!(members(&all).count(), REGS);
+    }
+
     fn build_words(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         build(&code, wave64, 256).unwrap()
+    }
+
+    /// A scalar destination field of 128 or more (a constant's code, not a
+    /// register) is refused or ignored, never an index past the scalar
+    /// codes the parking search keeps (found by fuzzing the translator).
+    #[test]
+    fn scalar_codes_past_the_registers_do_not_panic() {
+        // v_writelane_b32 v1, s0, 0: a program that parks a scalar, so the
+        // parking search runs.
+        const PARK: [u32; 2] = [0xD761_0001, 0x0001_0000];
+        for (words, wave64) in [
+            ([0xD4C5_A8D7, 0x9342_BFA0], true),
+            ([0xD401_53FF, 0x0509_8D04], false),
+            ([0xD4EC_FE8B, 0x1234_5678], false),
+        ] {
+            let words = [&PARK[..], &words[..], &[S_ENDPGM]].concat();
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = build(&code, wave64, 256);
+        }
     }
 
     fn input(p: &Program, reg: Reg) -> Value {
@@ -1944,6 +2273,28 @@ mod tests {
         assert!(reads.iter().all(|b| b.preds.len() == 1 && b.phis.is_empty()));
         // a block with one way in is left as it is
         assert!(split_joins(&q, &[0]).is_none());
+    }
+
+    /// (upstream #651; here behind `VICTORY_T1_SKIP_STALLS_UPSTREAM=1`, default off)
+    #[test]
+    fn an_empty_wave_keeps_its_skip_around_a_loop_that_can_reach_the_watchdog() {
+        let was = TEST_SKIP_STALLS_UPSTREAM.replace(Some(true));
+        let vcc = 0x7D88_0000; // v_cmp_gt_u32 vcc, s0, v0
+        let until_any_lane = skip(&[vcc, 0xBF86_FFFE], &[]); // s_cbranch_vccz to the compare
+        let while_any_lane = skip(&[vcc, 0xBF87_FFFE], &[]); // s_cbranch_vccnz to the compare
+        let from_inactive_lane = skip(&[
+            0x7E0C_0500, // v_readfirstlane_b32 s6, v0
+            0x8106_8106, // s_add_i32 s6, s6, 1
+            0xBF03_0006, // s_cmp_ge_i32 s6, s0
+            0xBF84_FFFD, // s_cbranch_scc0 to the increment
+        ], &[]);
+        for deep in [false, true] {
+            assert!(without_skips(&until_any_lane, deep).is_none());
+            assert!(without_skips(&from_inactive_lane, deep).is_none());
+            // With no active lane the comparison clears VCC, so this body executes once.
+            assert_eq!(skips(&without_skips(&while_any_lane, deep).expect("safe to enter")), 0);
+        }
+        TEST_SKIP_STALLS_UPSTREAM.set(was);
     }
 
     #[test]
@@ -2110,7 +2461,7 @@ mod tests {
         let [movreld, movrels, _] = &p.blocks[0].insts[..] else {
             panic!()
         };
-        let vgprs = |regs: &[(Reg, Value)]| -> Vec<u8> {
+        let vgprs = |regs: &[(Reg, Value)]| -> Vec<u16> {
             regs.iter()
                 .filter_map(|r| match r.0 {
                     Reg::V(v) => Some(v),

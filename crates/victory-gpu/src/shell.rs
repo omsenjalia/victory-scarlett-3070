@@ -123,8 +123,11 @@ pub fn display_name() -> Option<&'static str> {
 
 /// The window's caption: product, game, frame rate and time per frame
 /// over the last interval (`fps` 0: no frame was presented in it), draws
-/// per frame. The game's field is left out when there is no name.
-pub fn caption(name: &str, fps: f64, draws: f64) -> String {
+/// per frame, and whether host pipelines are still being made (`making`:
+/// those queued or in creation; 0: " | WARMED UP"). The game's field is
+/// left out when there is no name. The last field holds neither " ms" nor
+/// "draws": our scripts find those fields by them.
+pub fn caption(name: &str, fps: f64, draws: f64, making: u64) -> String {
     let ms = if fps > 0.0 {
         format!("{:.1}", 1000.0 / fps)
     } else {
@@ -136,7 +139,8 @@ pub fn caption(name: &str, fps: f64, draws: f64) -> String {
     } else {
         format!(" | {name}")
     };
-    format!("Scarlett{game} | {fps:.1} FPS | {ms} ms | {draws:.0} draws")
+    let state = if making > 0 { format!("COMPILING SHADERS ({making} left)") } else { "WARMED UP".to_owned() };
+    format!("Op-lite{game} | {fps:.1} FPS | {ms} ms | {draws:.0} draws | {state}")
 }
 
 /// The game's name in a window's text: the text itself, but for a
@@ -144,7 +148,7 @@ pub fn caption(name: &str, fps: f64, draws: f64) -> String {
 /// presenter made before, read again by a new one), whose game field it
 /// is (none: empty).
 pub fn game_in_caption(text: &str) -> &str {
-    let Some(rest) = text.strip_prefix("Scarlett") else {
+    let Some(rest) = text.strip_prefix("Op-lite") else {
         return text;
     };
     rest.strip_prefix(" | ")
@@ -188,15 +192,16 @@ pub fn present_maybe<R>(do_not_wait: u32, present: impl FnOnce(u32) -> R) -> Opt
 }
 
 /// The caption text for the window, from what the window said when first
-/// read (`first`, the title's caption): `Scarlett | <game> | F FPS | M ms |
-/// D draws`, the game's name from the manifest, else from `first`. The
-/// form our scripts parse (fields split at `|`).
-pub fn caption_for(first: &[u16], fps: f64, draws: f64) -> String {
+/// read (`first`, the title's caption): `Op-lite | <game> | F FPS | M ms |
+/// D draws | COMPILING SHADERS (n left)` or `| WARMED UP`, the game's name
+/// from the manifest, else from `first`. The form our scripts parse
+/// (fields split at `|`).
+pub fn caption_for(first: &[u16], fps: f64, draws: f64, making: u64) -> String {
     let name = match display_name() {
         Some(name) => name.to_owned(),
         None => game_in_caption(&String::from_utf16_lossy(first)).to_owned(),
     };
-    caption(&name, fps, draws)
+    caption(&name, fps, draws, making)
 }
 
 /// The logo files in `dir` for the small and the big icon, of those the
@@ -444,28 +449,34 @@ mod tests {
     #[test]
     fn the_caption_says_frame_rate_and_time_per_frame() {
         assert_eq!(
-            caption("Grand Theft Auto VI", 8.9, 4225.4),
-            "Scarlett | Grand Theft Auto VI | 8.9 FPS | 112.4 ms | 4225 draws"
+            caption("Grand Theft Auto VI", 8.9, 4225.4, 0),
+            "Op-lite | Grand Theft Auto VI | 8.9 FPS | 112.4 ms | 4225 draws | WARMED UP"
         );
         assert_eq!(
-            caption("Americas", 25.0, 10.0),
-            "Scarlett | Americas | 25.0 FPS | 40.0 ms | 10 draws"
+            caption("Americas", 25.0, 10.0, 37),
+            "Op-lite | Americas | 25.0 FPS | 40.0 ms | 10 draws | COMPILING SHADERS (37 left)"
         );
         // No frame presented in the interval.
         assert_eq!(
-            caption("Americas", 0.0, 0.0),
-            "Scarlett | Americas | 0.0 FPS | – ms | 0 draws"
+            caption("Americas", 0.0, 0.0, 0),
+            "Op-lite | Americas | 0.0 FPS | – ms | 0 draws | WARMED UP"
         );
         // No name: the field is left out.
         assert_eq!(
-            caption("", 30.0, 1.0),
-            "Scarlett | 30.0 FPS | 33.3 ms | 1 draws"
+            caption("", 30.0, 1.0, 2),
+            "Op-lite | 30.0 FPS | 33.3 ms | 1 draws | COMPILING SHADERS (2 left)"
         );
+        // The scripts' fields: exactly one with " ms", one with "draws".
+        for text in [caption("Americas", 25.0, 10.0, 37), caption("Americas", 25.0, 10.0, 0)] {
+            let fields: Vec<&str> = text.split('|').collect();
+            assert_eq!(fields.iter().filter(|f| f.contains(" ms")).count(), 1, "{text}");
+            assert_eq!(fields.iter().filter(|f| f.contains("draws")).count(), 1, "{text}");
+        }
         // The name in a window's text, also in a caption of ours.
         assert_eq!(game_in_caption("Americas"), "Americas");
-        assert_eq!(game_in_caption("Scarlett"), "");
-        assert_eq!(game_in_caption(&caption("Americas", 9.0, 1.0)), "Americas");
-        assert_eq!(game_in_caption(&caption("", 9.0, 1.0)), "");
+        assert_eq!(game_in_caption("Op-lite"), "");
+        assert_eq!(game_in_caption(&caption("Americas", 9.0, 1.0, 3)), "Americas");
+        assert_eq!(game_in_caption(&caption("", 9.0, 1.0, 0)), "");
     }
 
     #[test]

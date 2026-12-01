@@ -50,10 +50,6 @@ static BASE: AtomicU64 = AtomicU64::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static READ_AFTER: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) fn title_base() -> usize {
-    BASE.load(Ordering::Acquire) as usize
-}
-
 thread_local! {
     /// Locks under way on this thread: the real return address, the
     /// record, the handle.

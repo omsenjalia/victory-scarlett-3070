@@ -1474,6 +1474,8 @@ fn made_now(texture: &ID3D12Resource) {
         recent.pop_front();
     }
     recent.push_back((texture.as_raw() as usize, now));
+    drop(recent);
+    note_unseen(texture);
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
@@ -1619,6 +1621,125 @@ pub(crate) unsafe fn texture(
             None
         }
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// (merge) main's pool API beside OP-lite's pool. OP-lite's pool (above) is
+// the one that runs: main's rewrite of this module (a pool of small
+// textures, pieces from the fullest block, staging pool on by default,
+// buffers cut from blocks) is not merged in. What other modules call of it
+// is here, over OP-lite's blocks.
+// ---------------------------------------------------------------------------
+
+/// Empty blocks let go to Windows since the start, and their bytes (both
+/// pools, as main's `let_go`).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn let_go() -> [u64; 2] {
+    let blocks = lock(&TEXTURES).given_back + lock(&STAGING).given_back;
+    [blocks, blocks * BLOCK]
+}
+
+/// For the memory line: texture blocks by how full they are (under 25 %,
+/// 25-50 %, 50-75 %, 75 % and more), as main's `texture_fullness`.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn texture_fullness() -> [u64; 4] {
+    let pool = lock(&TEXTURES);
+    let mut out = [0u64; 4];
+    for b in pool.blocks.iter().flatten() {
+        let used = BLOCK.saturating_sub(b.room);
+        let quarter = ((used * 4) / BLOCK.max(1)).min(3) as usize;
+        out[quarter] += 1;
+    }
+    out
+}
+
+/// The widest free range of the texture blocks now: a texture no wider is
+/// placed without a new block (main's `texture_widest_free`).
+pub(crate) fn texture_widest_free() -> u64 {
+    lock(&TEXTURES).blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0)
+}
+
+/// The private data a resource cut from a block holds (as `give_back_with`).
+const POOLED_KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// Whether `texture` was placed inside a pool block (so D3D12 aliasing
+/// barriers are legal on it; committed textures must not receive them).
+pub(crate) fn is_pooled(texture: &ID3D12Resource) -> bool {
+    if !on() {
+        return false;
+    }
+    let mut size = 0u32;
+    // SAFETY: querying presence with `None` writes only `size` and does not AddRef.
+    unsafe { texture.GetPrivateData(&POOLED_KEY, &mut size, None).is_ok() }
+}
+
+/// Pooled textures made while submissions begun before them may still run:
+/// the submissions begun when each was made (with
+/// `crate::descriptor::host::show_new_later` only). (main, ported from
+/// Belobug/VIctory-Belobug-AMD 4cd2d13.)
+static UNSEEN: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, u64>>> = std::sync::LazyLock::new(Default::default);
+/// The newest of those numbers (nothing to look up once it has finished).
+static NEWEST_BEGUN: AtomicU64 = AtomicU64::new(0);
+
+/// Notes `texture` (made in a block now) for [`begun_before`].
+fn note_unseen(texture: &ID3D12Resource) {
+    if !crate::descriptor::host::show_new_later() {
+        return;
+    }
+    let begun = crate::host::submissions().0;
+    NEWEST_BEGUN.fetch_max(begun, Ordering::Relaxed);
+    let mut unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let finished = crate::host::submissions().1;
+    unseen.retain(|_, b| *b > finished);
+    unseen.insert(texture.as_raw() as usize, begun);
+}
+
+/// The submissions begun when `texture` was made in a block, if one of
+/// those may still be on the card: lists already sent then must not find it
+/// in a slot they read by index (`crate::descriptor::host::show_new_later`).
+pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
+    if NEWEST_BEGUN.load(Ordering::Relaxed) <= crate::host::submissions().1 {
+        return None;
+    }
+    let finished = crate::host::submissions().1;
+    let raw = texture.as_raw() as usize;
+    let unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
+    unseen.get(&raw).copied().filter(|&begun| begun > finished)
+}
+
+/// Where a buffer of [`cpu_buffer`] lies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum CpuBuffer {
+    /// An upload buffer (`crate::host::Host::upload_buffer`).
+    Upload,
+    /// A shared buffer (`crate::host::Host::shared_buffer_now`).
+    Shared,
+}
+
+/// Buffers cut from blocks since the start, by kind (upload, shared): none here.
+#[allow(dead_code)]
+pub(crate) static CUT_BUFFERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// main's `VICTORY_BUFFER_POOL` (buffers cut from blocks; on by default
+/// there). (merge) Not ported over OP-lite's pool: off, and `=1` says so.
+pub(crate) fn buffers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var_os("VICTORY_BUFFER_POOL").is_some_and(|v| v == "1") {
+            tracing::warn!("VICTORY_BUFFER_POOL=1: buffers cut from blocks are not in this build; each buffer is its own allocation");
+        }
+        false
+    })
+}
+
+/// A buffer of `size` bytes in a block of `kind` (main's). `None`: not
+/// pooled; the caller makes an allocation of its own ([`buffers_on`]).
+pub(crate) fn cpu_buffer(_device: &ID3D12Device, _kind: CpuBuffer, _size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if !buffers_on() {
+        return None;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2027,4 +2148,10 @@ mod tests {
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
     }
+}
+
+/// How many empty blocks of textures are kept now, for the log (VIctory-NVIDIA's API).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn spares_now() -> usize {
+    SPARES.load(Ordering::Relaxed)
 }

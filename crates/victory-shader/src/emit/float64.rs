@@ -70,8 +70,8 @@ impl Lower<'_> {
             }
             let (rl, rh) = self.split_double(r);
             let c = self.cur;
-            let (lower_lo, upper_lo) = self.exchange_halves(c, rl);
-            let (lower_hi, upper_hi) = self.exchange_halves(c, rh);
+            let (lower_lo, upper_lo) = self.exchange_halves(c, rl)?;
+            let (lower_hi, upper_hi) = self.exchange_halves(c, rh)?;
             let lower = self.make_double(lower_lo, lower_hi);
             let upper = self.make_double(upper_lo, upper_hi);
             self.s.m.bin(self.cur, Bin::Add, lower, upper)
@@ -150,7 +150,7 @@ impl Lower<'_> {
 
     /// Reads an IEEE-754 binary64 operand as `(lo, hi)` 32-bit words, applying
     /// `abs` and `neg` input modifiers on operand `k`.
-    fn f64_pair(&mut self, inst: &Inst, k: usize) -> Result<(V, V), Why> {
+    pub(super) fn f64_pair(&mut self, inst: &Inst, k: usize) -> Result<(V, V), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
