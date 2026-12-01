@@ -63,23 +63,28 @@ const DEVICES: usize = MOUSE + 1;
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
-/// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
-    (b'X', X),
-    (b'Y', Y),
-    (0x26, UP), // arrows
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
+/// The keyboard's stand-in gamepad (virtual key, button); `keybinds.txt` lists it.
+/// Sticks: W/A/S/D left, Mouse (or I/J/K/L) right; triggers Right/Left Click (Z backup for LT).
+const FALLBACK_BUTTONS: [(u8, u32); 19] = [
+    (0x1B, MENU),           // Esc: Pause Menu
+    (b'V', VIEW),           // V: Change Camera
+    (b'M', VIEW),           // M: Interaction Menu (hold)
+    (0x0D, A),              // Enter: Menu Accept
+    (0x20, A),              // Space: Jump / Menu Accept
+    (0x08, B),              // Backspace: Menu Back
+    (b'R', B),              // R: Reload / Melee
+    (b'X', X),              // X: Xbox X
+    (b'F', Y),              // F: Enter / Exit Vehicle
+    (0x26, UP),             // Up Arrow: Phone
+    (0x28, DOWN),           // Down Arrow: Zoom Minimap
+    (0xA4, DOWN),           // Left Alt: Character Switch Wheel
+    (0x25, LEFT),           // Left Arrow: D-Pad Left
+    (0x27, RIGHT),          // Right Arrow: D-Pad Right
+    (b'E', RIGHT),          // E: Context Action / Headlights / Talk
+    (0x09, LEFT_SHOULDER),  // Tab: Weapon / Radio Wheel
+    (b'Q', RIGHT_SHOULDER), // Q: Take Cover / Handbrake
+    (0xA0, LEFT_STICK),     // Left Shift: Sprint (L3)
+    (0xA2, RIGHT_STICK),    // Left Ctrl: Crouch / Look Behind (R3)
 ];
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
@@ -151,7 +156,16 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
+fn fallback(keys: &[KeyState], mouse: Option<MouseState>, mouse_delta: (i64, i64)) -> PadState {
+    fallback_with_driving(keys, mouse, mouse_delta, driving::is_driver())
+}
+
+fn fallback_with_driving(
+    keys: &[KeyState],
+    mouse: Option<MouseState>,
+    mouse_delta: (i64, i64),
+    driving: bool,
+) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -159,17 +173,324 @@ fn fallback(keys: &[KeyState]) -> PadState {
             0.0
         }
     };
+    let mouse_buttons = mouse.map_or(0, |m| m.buttons);
+    static MOUSE_FLOOR: LazyLock<f32> = LazyLock::new(|| {
+        std::env::var("VICTORY_MOUSE_FLOOR")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.45)
+            .clamp(0.0, 0.95)
+    });
+    static MOUSE_SENS: LazyLock<f32> = LazyLock::new(|| {
+        std::env::var("VICTORY_MOUSE_SENS")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.16)
+            .max(0.0)
+    });
+    let stick_from_mouse = |delta: i64| -> f32 {
+        if delta == 0 {
+            0.0
+        } else {
+            let mag = (*MOUSE_FLOOR + (delta.unsigned_abs() as f32) * *MOUSE_SENS).min(1.0);
+            mag.copysign(delta as f32)
+        }
+    };
+    let key_rx = on(b'L') - on(b'J');
+    let key_ry = on(b'I') - on(b'K');
+    let right_x = if key_rx != 0.0 {
+        key_rx
+    } else {
+        stick_from_mouse(mouse_delta.0)
+    };
+    let right_y = if key_ry != 0.0 {
+        key_ry
+    } else {
+        stick_from_mouse(-mouse_delta.1)
+    };
+    let base_lt: f32 = if mouse_buttons & 2 != 0 || on(b'Z') != 0.0 {
+        1.0
+    } else {
+        0.0
+    };
+    let base_rt: f32 = if mouse_buttons & 1 != 0 { 1.0 } else { 0.0 };
+    let (left_trigger, right_trigger, left_y) = if driving {
+        (
+            base_lt.max(on(b'S')),
+            base_rt.max(on(b'W')),
+            on(0xA0) - on(0xA2),
+        )
+    } else {
+        (base_lt, base_rt, on(b'W') - on(b'S'))
+    };
     PadState {
         buttons: FALLBACK_BUTTONS
             .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
+            .filter(|&&(vk, _)| !(driving && matches!(vk, 0xA0..=0xA3)) && on(vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
+        left_trigger,
+        right_trigger,
         left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+        left_y,
+        right_x,
+        right_y,
+    }
+}
+
+/// Pure-memory driver-seat detection for a retail game (`game_scarlett_master.exe`),
+/// so `W`/`S` drive forward/backward in vehicles without firing on foot.
+mod driving {
+    use std::sync::OnceLock;
+
+    const LOOK_PULL: usize = 0x00e4_e3d0;
+    const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+    const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
+    const USER_PAUSE: usize = 0x0abb_e2e0;
+    const MENU_PAUSE: usize = 0x0abb_e2e1;
+    const SYS_PAUSE: usize = 0x0744_6278;
+    const EXTRA_PAUSE: usize = 0x0745_3ed0;
+    const UI_MODAL_MGR: usize = 0x09e2_4df8;
+    const LOCAL_PLAYER: usize = 0x0ab5_6e38;
+
+    const ENTITY_TYPE_VEHICLE: u8 = 2;
+    const ENTITY_TYPE_PED: u8 = 3;
+    const INVALID_HANDLE_IDX: u32 = 0x0001_ffff;
+    const MODEL_TYPE_MASK: u8 = 0x07;
+    const MODEL_TYPE_VEHICLE: u8 = 5;
+    const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
+    const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62;
+
+    const PED_COMP_STRIDE: usize = 0x0abb_eecc;
+    const PED_COMP_MAP: usize = 0x0abb_eed8;
+    const PED_COMP_POOLS: usize = 0x0abb_eee8;
+    const PED_COMP_VEH_ALT: usize = 0x46;
+    const PED_COMP_VEHICLE: usize = 0x47;
+    const PED_IN_VEHICLE_BIT: u32 = 0x20;
+    const PED_POOL: usize = 0x0abb_6918;
+    const ENTITY_POOL_PED: usize = 0x0abb_e7d8;
+    const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
+    const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
+    const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
+
+    fn ptr_ok(at: u64) -> bool {
+        at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
+    }
+
+    fn ptr_ok_u16(at: u64) -> bool {
+        at >= 0x1_0000 && (at >> 47) == 0 && (at & 1) == 0
+    }
+
+    fn verified_base() -> usize {
+        static VERIFIED: OnceLock<usize> = OnceLock::new();
+        let base = crate::readback::title_base();
+        if base == 0 {
+            return 0;
+        }
+        *VERIFIED.get_or_init(|| {
+            // SAFETY: `readback::title_base()` is non-zero only after the title image is mapped.
+            let matches = unsafe {
+                std::slice::from_raw_parts((base + LOOK_PULL) as *const u8, LOOK_PULL_PROLOGUE.len())
+                    == LOOK_PULL_PROLOGUE
+            };
+            if matches { base } else { 0 }
+        })
+    }
+
+    unsafe fn ecs_slot_ptr(
+        ent_idx: usize,
+        stride: usize,
+        map: u64,
+        pools: u64,
+        comp_id: usize,
+    ) -> Option<u64> {
+        if ent_idx == INVALID_HANDLE_IDX as usize
+            || !(1..=512).contains(&stride)
+            || comp_id >= stride
+            || !ptr_ok_u16(map)
+            || !ptr_ok(pools)
+        {
+            return None;
+        }
+        // SAFETY: `map` and `pools` were validated with `ptr_ok_u16`/`ptr_ok`.
+        unsafe {
+            let slot = (map as *const u16).add(ent_idx * stride + comp_id).read_unaligned();
+            if slot == 0xffff {
+                return None;
+            }
+            let pool_base = ((pools + (comp_id * 16) as u64) as *const u64).read_unaligned();
+            let elem_size = ((pools + (comp_id * 16 + 8) as u64) as *const u64).read_unaligned();
+            if !ptr_ok(pool_base) || !(1..=0x4_0000).contains(&elem_size) {
+                return None;
+            }
+            let comp = pool_base.checked_add(u64::from(slot).checked_mul(elem_size)?)?;
+            ptr_ok(comp).then_some(comp)
+        }
+    }
+
+    unsafe fn ped_ecs_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> {
+        if (ped_handle & 0x003e_0000) != 0x0006_0000 {
+            return None;
+        }
+        let ent_idx = (ped_handle & INVALID_HANDLE_IDX) as usize;
+        // SAFETY: `base` points to the verified game image.
+        unsafe {
+            let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
+            let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
+            let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
+            ecs_slot_ptr(ent_idx, stride, map, pools, comp_id)
+        }
+    }
+
+    unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
+        let idx = ped_ref & INVALID_HANDLE_IDX;
+        if idx == INVALID_HANDLE_IDX {
+            return None;
+        }
+        // SAFETY: `base` points to the verified game image.
+        unsafe {
+            let mut pool = ((base + PED_POOL) as *const u64).read_unaligned();
+            if !ptr_ok(pool) {
+                pool = ((base + ENTITY_POOL_PED) as *const u64).read_unaligned();
+            }
+            if !ptr_ok(pool) {
+                return None;
+            }
+            let storage = (pool as *const u64).read_unaligned();
+            let elem_size = u64::from(((pool + 0x08) as *const u32).read_unaligned());
+            let flags_ptr = ((pool + 0x28) as *const u64).read_unaligned();
+            let occ_mask = ((pool + 0x30) as *const u32).read_unaligned();
+            if !ptr_ok(storage)
+                || !ptr_ok(flags_ptr)
+                || occ_mask == 0
+                || !(1..=0x4_0000).contains(&elem_size)
+            {
+                return None;
+            }
+            let flag = ((flags_ptr + u64::from(idx) * 4) as *const u32).read_unaligned();
+            if (flag & occ_mask) != occ_mask || (flag & 0x07fe_0000) != (ped_ref & 0xfffe_0000) {
+                return None;
+            }
+            let ped = storage.checked_add(u64::from(idx).checked_mul(elem_size)?)?;
+            if ptr_ok(ped) && ((ped + 0x30) as *const u8).read() == ENTITY_TYPE_PED {
+                Some(ped)
+            } else {
+                None
+            }
+        }
+    }
+
+    unsafe fn vehicle_ped_is_in(base: usize, local_player: u64, ped_handle: u32) -> Option<u64> {
+        if !ptr_ok(local_player) {
+            return None;
+        }
+        // SAFETY: `local_player` is pointer-validated.
+        unsafe {
+            if ((local_player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+                return None;
+            }
+            if let Some(comp47) = ped_ecs_comp(base, ped_handle, PED_COMP_VEHICLE) {
+                let flags = ((comp47 + 0x10) as *const u32).read_unaligned();
+                let veh = ((comp47 + 0x898) as *const u64).read_unaligned();
+                if (flags & PED_IN_VEHICLE_BIT) != 0
+                    && ptr_ok(veh)
+                    && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE
+                {
+                    return Some(veh);
+                }
+            }
+            if let Some(comp46) = ped_ecs_comp(base, ped_handle, PED_COMP_VEH_ALT)
+                && (((comp46 + 0xdb2) as *const u8).read() & 1) != 0
+            {
+                let veh = ((comp46 + 0xda0) as *const u64).read_unaligned();
+                if ptr_ok(veh) && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE {
+                    return Some(veh);
+                }
+            }
+            None
+        }
+    }
+
+    unsafe fn is_ped_driver_of_vehicle(base: usize, veh: u64, local_player: u64) -> bool {
+        // SAFETY: `veh` and `base` are validated.
+        unsafe {
+            let veh_handle = ((veh + 0x9c) as *const u32).read_unaligned();
+            if (veh_handle & 0x003e_0000) != 0x0004_0000 {
+                return false;
+            }
+            let ent_idx = (veh_handle & INVALID_HANDLE_IDX) as usize;
+            let type_idx = ((veh_handle >> 17) & 0x1f) as usize;
+            let reg = base + GLOBAL_COMP_REGISTRY + type_idx * GLOBAL_COMP_REG_STRIDE;
+            let stride = ((reg + 0x14) as *const u32).read_unaligned() as usize;
+            let comp_slot = *((reg + VEH_SEAT_COMP_SLOT_OFF) as *const u8) as usize;
+            if comp_slot == 0xff {
+                return false;
+            }
+            let map = ((reg + 0x20) as *const u64).read_unaligned();
+            let pools = ((reg + 0x30) as *const u64).read_unaligned();
+            let Some(seat_comp) = ecs_slot_ptr(ent_idx, stride, map, pools, comp_slot) else {
+                return false;
+            };
+            let seat_mgr = seat_comp + 0x40;
+            let driver_seat = *(seat_mgr as *const u8) as usize;
+            if driver_seat > 0x0f {
+                return false;
+            }
+            let ped_ref =
+                ((seat_mgr + 0x44 + (driver_seat * 4) as u64) as *const u32).read_unaligned();
+            ped_from_pool_ref(base, ped_ref) == Some(local_player)
+        }
+    }
+
+    unsafe fn is_aircraft_vehicle(veh: u64) -> bool {
+        let veh_untagged = veh & !0x0f;
+        if !ptr_ok(veh_untagged) {
+            return false;
+        }
+        // SAFETY: `veh_untagged` is pointer-validated.
+        unsafe {
+            let model_info = ((veh_untagged + 0x20) as *const u64).read_unaligned();
+            if !ptr_ok(model_info) {
+                return false;
+            }
+            if (((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK) != MODEL_TYPE_VEHICLE
+            {
+                return false;
+            }
+            let veh_type = ((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned();
+            veh_type <= 6 && ((VEH_TYPE_AIRCRAFT_MASK >> veh_type) & 1) != 0
+        }
+    }
+
+    pub(super) fn is_driver() -> bool {
+        let base = verified_base();
+        if base == 0 {
+            return false;
+        }
+        // SAFETY: `base` was verified against the title's `LOOK_PULL` prologue.
+        unsafe {
+            let local_player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+            if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+                || *((base + USER_PAUSE) as *const u8) != 0
+                || *((base + MENU_PAUSE) as *const u8) != 0
+                || *((base + SYS_PAUSE) as *const u8) != 0
+                || ((base + EXTRA_PAUSE) as *const u32).read_unaligned() != 0
+                || local_player == 0
+            {
+                return false;
+            }
+            let modal_mgr = ((base + UI_MODAL_MGR) as *const u64).read_unaligned();
+            if ptr_ok(modal_mgr) && ((modal_mgr + 0x14) as *const u32).read_unaligned() != 0 {
+                return false;
+            }
+            if !ptr_ok(local_player) {
+                return false;
+            }
+            let ped_handle = ((local_player + 0x9c) as *const u32).read_unaligned();
+            let Some(veh) = vehicle_ped_is_in(base, local_player, ped_handle) else {
+                return false;
+            };
+            is_ped_driver_of_vehicle(base, veh, local_player) && !is_aircraft_vehicle(veh)
+        }
     }
 }
 
@@ -389,6 +710,8 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// Last sampled cumulative mouse position, for relative right-stick look.
+    previous_mouse: Option<(i64, i64)>,
 }
 
 pub struct Hub {
@@ -838,6 +1161,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                previous_mouse: None,
             }),
             returned: Condvar::new(),
         }));
@@ -927,9 +1251,17 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        let mouse_delta = match (self.previous_mouse, mouse) {
+            (Some((px, py)), Some(m)) => (m.position_x - px, m.position_y - py),
+            _ => (0, 0),
+        };
+        self.previous_mouse = mouse.map(|m| (m.position_x, m.position_y));
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads
+                .into_iter()
+                .flatten()
+                .fold(fallback(&keys, mouse, mouse_delta), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -938,7 +1270,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys, mouse, mouse_delta)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1580,7 +1912,7 @@ mod host {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
@@ -1594,7 +1926,7 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, SetCursorPos,
     };
 
     use super::*;
@@ -1718,6 +2050,7 @@ mod host {
                 return None;
             }
             let (mut point, mut rect) = (POINT::default(), RECT::default());
+            let mut active_window = None;
             let position = focused_window().and_then(|window| {
                 // SAFETY: all outputs are local and all coordinates use the same window.
                 let sampled = unsafe {
@@ -1726,7 +2059,12 @@ mod host {
                         && GetClientRect(window, &mut rect) != 0
                         && GetForegroundWindow() == window
                 };
-                sampled.then_some((point.x, point.y))
+                if sampled {
+                    active_window = Some(window);
+                    Some((point.x, point.y))
+                } else {
+                    None
+                }
             });
             let (cursor, (dx, dy)) =
                 mouse_delta(self.previous_cursor, position, (rect.right, rect.bottom));
@@ -1734,6 +2072,23 @@ mod host {
             if cursor.is_none() {
                 self.mouse = MouseState::default();
                 return None;
+            }
+            if let Some(window) = active_window
+                && rect.right > 0
+                && rect.bottom > 0
+            {
+                let client_center = (rect.right / 2, rect.bottom / 2);
+                let mut screen_center = POINT {
+                    x: client_center.0,
+                    y: client_center.1,
+                };
+                // SAFETY: `window` is the focused foreground window with a non-empty client rect.
+                if unsafe {
+                    ClientToScreen(window, &mut screen_center) != 0
+                        && SetCursorPos(screen_center.x, screen_center.y) != 0
+                } {
+                    self.previous_cursor = Some(client_center);
+                }
             }
             self.mouse.position_x += dx;
             self.mouse.position_y += dy;
@@ -2110,8 +2465,12 @@ mod tests {
         register(hub, KEYBOARD_KIND, 2, &log);
         assert_eq!(*log.lock().unwrap(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
 
-        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
+        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(0xA2)];
         host.lock().unwrap().keys = keys.clone();
+        host.lock().unwrap().mouse = Some(MouseState {
+            buttons: 1,
+            ..Default::default()
+        });
         hub.poll();
         let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
         let count = slot::<extern "system" fn(*const Reading) -> u32, _>(r, 0x70);
@@ -2127,7 +2486,7 @@ mod tests {
         assert_eq!(
             pad(r),
             PadState {
-                buttons: A,
+                buttons: A | RIGHT_STICK,
                 left_y: 1.0,
                 right_x: 1.0,
                 right_trigger: 1.0,
@@ -2137,6 +2496,26 @@ mod tests {
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+    }
+
+    #[test]
+    fn driving_mode_maps_ws_to_triggers_and_shift_ctrl_to_pitch() {
+        let keys = vec![key(b'W'), key(b'D'), key(0xA0)];
+        let on_foot = fallback_with_driving(&keys, None, (0, 0), false);
+        assert_eq!(on_foot.right_trigger, 0.0);
+        assert_eq!(on_foot.left_y, 1.0);
+        assert_eq!(on_foot.buttons, LEFT_STICK);
+
+        let driving = fallback_with_driving(&keys, None, (0, 0), true);
+        assert_eq!(driving.right_trigger, 1.0);
+        assert_eq!(driving.left_x, 1.0);
+        assert_eq!(driving.left_y, 1.0);
+        assert_eq!(driving.buttons, 0);
+
+        let braking = fallback_with_driving(&[key(b'S'), key(0xA2)], None, (0, 0), true);
+        assert_eq!(braking.left_trigger, 1.0);
+        assert_eq!(braking.left_y, -1.0);
+        assert_eq!(braking.buttons, 0);
     }
 
     #[test]

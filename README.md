@@ -137,8 +137,12 @@ Good to know:
   (`%LOCALAPPDATA%\victory-scarlett\cache` unless you chose another).
 - **The first session still stutters a little** while the graphics driver builds its own pipelines; later
   sessions are smoother.
-- **Controls:** an Xbox controller works. On the keyboard: W A S D move, I J K L camera, Enter = A, Backspace = B,
-  X and Y, Z / C = left / right trigger, Q / E = LB / RB, arrows = D-pad, Esc = Menu, Tab = View.
+- **Controls:** an Xbox controller works. On the keyboard & mouse (active while the window is focused):
+  - `W A S D` = move / steer (`W` / `S` automatically map to `RT` / `LT` accelerate / brake when driving a retail game vehicle)
+  - `Mouse` (cursor-locked, or `I J K L` fallback) = camera (`VICTORY_MOUSE_FLOOR=0.45`, `VICTORY_MOUSE_SENS=0.16`, `VICTORY_GAMEPAD_MOUSE=0` to disable)
+  - `Left Click` = `RT`, `Right Click` (or `Z`) = `LT`, `Space` / `Enter` = `A`, `R` / `Backspace` = `B`, `X` = `X`, `F` = `Y`
+  - `Tab` = `LB`, `Q` = `RB`, `Left Shift` = `L3`, `Left Ctrl` = `R3`, `V` / `M` = `View`, `Esc` = `Menu`
+  - `Up` / `Left` / `Down` (`Left Alt`) / `Right` (`E`) = D-Pad
 - **Do not use `Play-VIctory.cmd`** for this: that is the base's launcher, with Series S and other settings.
 - **Ray tracing** is off by default (the game's own, much slower). To turn it on, start it from PowerShell:
 
