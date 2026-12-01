@@ -977,7 +977,7 @@ struct Aligned16(windows_sys::Win32::System::Diagnostics::Debug::CONTEXT);
 pub(crate) fn probe_hit(at: usize, context: *const windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) {
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::System::Diagnostics::Debug::{RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER};
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE};
     use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetCurrentThreadStackLimits};
     if !ARMED_ANY.load(Ordering::Acquire) {
         return;
@@ -991,7 +991,7 @@ pub(crate) fn probe_hit(at: usize, context: *const windows_sys::Win32::System::D
     if !crate::watch::guarded_block(page) {
         let mut old = 0;
         // SAFETY: a page we made read-only; only its protection changes back.
-        unsafe { VirtualProtect((page * PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old) };
+        unsafe { crate::land::touch::protect((page * PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old) };
     }
     drop(armed);
     if !first {
@@ -1079,6 +1079,16 @@ fn thread_name(id: u32) -> String {
         CloseHandle(thread);
         if text.is_empty() { format!("thread {id}") } else { format!("{text} ({id})") }
     }
+}
+
+/// (`VICTORY_VRAM_CENSUS`) Names of code addresses, each as `module!symbol+offset` (or
+/// `module+offset` without symbols), with the symbol library loaded once for these.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn code_names(addresses: &[u64]) -> Vec<String> {
+    static SYMBOLS: Mutex<Option<Option<Symbols>>> = Mutex::new(None);
+    let mut symbols = SYMBOLS.lock().unwrap_or_else(|e| e.into_inner());
+    let symbols = symbols.get_or_insert_with(Symbols::load);
+    addresses.iter().map(|&a| code_name(symbols, a)).collect()
 }
 
 /// The system's symbol library, for our own code.

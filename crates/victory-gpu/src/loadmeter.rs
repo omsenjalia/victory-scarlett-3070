@@ -372,7 +372,7 @@ fn query(at: usize) -> (u32, usize) {
 fn protect(at: usize, len: usize, prot: u32) -> bool {
     let mut old = 0;
     // SAFETY: committed title memory; only the guard bit changes.
-    unsafe { windows_sys::Win32::System::Memory::VirtualProtect(at as *const _, len, prot, &mut old) != 0 }
+    unsafe { crate::land::touch::protect(at as *const _, len, prot, &mut old) != 0 }
 }
 
 /// From `watch`'s vectored handler, first: a guard-page violation on a page we armed. True: go on.
