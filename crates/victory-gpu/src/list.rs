@@ -249,10 +249,26 @@ pub(crate) fn external(this: This, work: External) -> bool {
 #[cfg(windows)]
 fn run_external(this: This, work: External) {
     with_state(this, |host, state| {
-        if work(host) {
+        EXTERNAL_HEAP.set(state.title_view_heap());
+        let recorded = work(host);
+        EXTERNAL_HEAP.set(0);
+        if recorded {
             state.replay(host);
         }
     });
+}
+
+#[cfg(windows)]
+thread_local! {
+    static EXTERNAL_HEAP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// For [`External`] work, while it runs: the title's view heap bound on the
+/// list at that place (0: none). (fxceless/blackbebecomp 52c867c, for
+/// `crate::rt`.)
+#[cfg(windows)]
+pub(crate) fn external_view_heap() -> usize {
+    EXTERNAL_HEAP.get()
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -364,6 +380,13 @@ impl Detached {
     pub(crate) fn release_tables(&mut self) {
         // The submitted host recording was taken from the title list.
         self._state.tables_done(true);
+    }
+
+    /// As [`Detached::release_tables`], for a caller that holds a lock: what
+    /// the list held, to be dropped once the lock is let go
+    /// ([`crate::draw::State::tables_taken`]).
+    pub(crate) fn take_tables(&mut self) -> Option<crate::draw::TablesHeld> {
+        self._state.tables_taken()
     }
 }
 
@@ -1138,6 +1161,28 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     }
 }
 
+/// With the title's unordered access barrier on a depth texture that has a stencil plane, the
+/// same barrier on its depth plane's twin ([`crate::resource::twin_plane_resource`]), which
+/// shaders write through unordered access views of that plane as well; [`host_barrier`] names
+/// the colour twin alone (`VICTORY_PLANE_TWIN_BARRIER=1`; off by default).
+///
+/// The tiled lighting writes its material classes through the depth plane, so with the barrier
+/// on one twin a later pass could read classes still being written, or the frame before's, and
+/// the deferred lighting shaded tiles with the wrong class: a dark patch with blocky edges on a
+/// wall. Ported from ProjectLeonida/mandy 2cb6bdd45 (NotRexed), after KyleS98/VIctory-Neo
+/// d533ce6 and sub-north/Subsystem 664d7ec6 (GPL-3.0), whose tracer saw the patch in 2 launches
+/// of 5 before and in none of 25 after.
+#[cfg(windows)]
+fn plane_twin_barrier(b: &Barrier) -> Option<Barrier> {
+    use windows::core::Interface;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if b.kind != 2 || b.first.is_null() || !*ON.get_or_init(|| std::env::var("VICTORY_PLANE_TWIN_BARRIER").is_ok_and(|v| v == "1")) {
+        return None;
+    }
+    let plane = crate::resource::twin_plane_resource(b.first)?;
+    Some(Barrier { first: plane.as_raw().cast_const().cast(), ..*b })
+}
+
 /// An unordered access barrier on every resource: earlier shader writes
 /// finish before later work reads or writes.
 const UAV_BARRIER: Barrier = Barrier {
@@ -1208,7 +1253,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         if crate::host::place::narrow_legacy() {
             let mut host: Vec<Barrier> = barriers
                 .iter()
-                .filter_map(|b| host_barrier(list, b))
+                .flat_map(|b| host_barrier(list, b).into_iter().chain(plane_twin_barrier(b)))
                 .collect();
             use std::sync::atomic::Ordering::Relaxed;
             use windows::Win32::Graphics::Direct3D12::*;
@@ -1308,7 +1353,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // vanish. Seen in play, not yet understood.
             let mut host: Vec<Barrier> = barriers
                 .iter()
-                .filter_map(|b| host_barrier(list, b))
+                .flat_map(|b| host_barrier(list, b).into_iter().chain(plane_twin_barrier(b)))
                 .collect();
             if needs_uav {
                 host.push(UAV_BARRIER);

@@ -163,10 +163,27 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     crate::timeline::told("an event asked for", this as usize, value);
     if event.is_null() {
         drop(waiters);
-        return block_until(this, value);
+        let began = std::time::Instant::now();
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let span = crate::timeline::span("the title waits for a fence (no event)");
+        let r = block_until(this, value);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        span.end();
+        BLOCKED[0].fetch_add(1, Ordering::Relaxed);
+        BLOCKED[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        return r;
     }
     waiters.push((value, event as usize));
     S_OK
+}
+
+/// Since the last call of [`blocked_waits`]: the title's waits for a fence
+/// without an event that were not met at the call, and their microseconds.
+static BLOCKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`BLOCKED`], taken.
+pub(crate) fn blocked_waits() -> (u64, u64) {
+    (BLOCKED[0].swap(0, Ordering::Relaxed), BLOCKED[1].swap(0, Ordering::Relaxed))
 }
 
 /// What a blocking wait failed with before it blocked, and still fails with
@@ -261,6 +278,46 @@ fn block_until(_: This, value: u64) -> HRESULT {
     tracing::warn!(value, "blocking fence wait without a host");
     WAIT_FAILED
 }
+/// (`VICTORY_TITLE_WAKE=1`, ghidra-thin 5.A) Bumped, and its waiters woken,
+/// each time a fence's value moves (a signal or a bottom-of-pipe write into
+/// it): the title's chunk loops wait on it instead of `Sleep(1)`.
+pub static FENCES_MOVED: AtomicU64 = AtomicU64::new(0);
+/// Whether [`FENCES_MOVED`] is kept (set once at install by the HLE side).
+static WAKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// (`VICTORY_TOKEN_METER=1`) Called with the fence and its new value each
+/// time a value moves: an `fn(usize, u64)`, 0 for none.
+static ON_MOVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Keeps [`FENCES_MOVED`] from now on (`VICTORY_TITLE_WAKE=1`).
+pub fn keep_moves() {
+    WAKE.store(true, Ordering::Release);
+}
+
+/// Calls `f(fence, value)` each time a fence's value moves (one routine;
+/// a later call replaces it).
+pub fn on_moved(f: fn(usize, u64)) {
+    ON_MOVED.store(f as usize, Ordering::Release);
+}
+
+/// What follows a move of `fence` to `value`: the meter's routine, the
+/// counter of moves and its waiters.
+fn moved(this: usize, value: u64) {
+    let f = ON_MOVED.load(Ordering::Acquire);
+    if f != 0 {
+        // SAFETY: stored by `on_moved` from an `fn(usize, u64)`.
+        let f: fn(usize, u64) = unsafe { std::mem::transmute(f) };
+        f(this, value);
+    }
+    if WAKE.load(Ordering::Acquire) {
+        FENCES_MOVED.fetch_add(1, Ordering::AcqRel);
+        #[cfg(windows)]
+        // SAFETY: a static's address; wakes the title's chunk loops.
+        unsafe {
+            windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const FENCES_MOVED).cast());
+        }
+    }
+}
+
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
@@ -281,6 +338,7 @@ pub(crate) fn set(this: This, value: u64) {
     unsafe {
         windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
     }
+    moved(this as usize, value);
 }
 /// A list's bottom-of-pipe write of `bytes` at `at` has landed
 /// (`crate::queue::Written::write`). If it went into a fence's value (the
@@ -306,6 +364,16 @@ pub(crate) fn written(at: usize, bytes: usize) {
         }
         !reached
     });
+    drop(waiters);
+    if WAKE.load(Ordering::Acquire) {
+        #[cfg(windows)]
+        // SAFETY: the live fence's value (as in `set`): a thread of the
+        // title's waiting on it with WaitOnAddress wakes now.
+        unsafe {
+            windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
+        }
+    }
+    moved(fence as *const Fence as usize, value);
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
@@ -424,6 +492,44 @@ mod tests {
         assert!(start.elapsed() >= late, "returned before the write");
         assert_eq!(completed(f), 7);
         writer.join().unwrap();
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    /// (`VICTORY_TITLE_WAKE`) A signal and a write at the fence's address
+    /// each bump the counter of moves, and a thread waiting on the counter
+    /// with WaitOnAddress wakes at the signal, not at its time-out.
+    #[cfg(windows)]
+    #[test]
+    fn moves_are_counted_and_wake_a_waiter() {
+        type Signal = extern "system" fn(This, u64) -> HRESULT;
+        keep_moves();
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let before = FENCES_MOVED.load(Ordering::Acquire);
+        let address = f as usize;
+        let waiter = std::thread::spawn(move || {
+            let seen = FENCES_MOVED.load(Ordering::Acquire);
+            let start = std::time::Instant::now();
+            // SAFETY: a static's address and a local compare value.
+            unsafe {
+                windows_sys::Win32::System::Threading::WaitOnAddress(
+                    (&raw const FENCES_MOVED).cast(),
+                    (&raw const seen).cast(),
+                    8,
+                    5000,
+                );
+            }
+            start.elapsed()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let s = slot::<Signal>(address as This, 0x50);
+        assert_eq!(s(address as This, 4), S_OK);
+        assert!(waiter.join().unwrap() < std::time::Duration::from_millis(2500), "woken by the signal");
+        assert!(FENCES_MOVED.load(Ordering::Acquire) > before);
+        let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f) as usize;
+        let mid = FENCES_MOVED.load(Ordering::Acquire);
+        crate::queue::Written::Value(6).write(at as *mut u8, 8);
+        assert!(FENCES_MOVED.load(Ordering::Acquire) > mid, "a write into the value is a move");
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 

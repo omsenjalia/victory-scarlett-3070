@@ -4402,3 +4402,25 @@ fn a_skip_around_a_loop_that_stalls_without_lanes_is_kept_when_asked() {
     assert_eq!(kept[0], 0, "nothing kept without the switch");
     assert!(kept[1] > 0, "the stalling skip kept with the switch");
 }
+
+/// The four GPU particle emitters from models (foxhound 10c5f8b) are widened only with
+/// `VICTORY_WIDE_EMITTERS=1` (or the whole list), each at groups of 64 only.
+#[test]
+fn particle_emitters_are_widened_only_when_asked() {
+    if std::env::var_os("VICTORY_T1_WIDE_KERNELS").is_some() {
+        return;
+    }
+    let attach_mesh = [0x37, 0x0e, 0x87, 0xce, 0x06, 0x2b, 0x9a, 0x4d, 0xed, 0x2a, 0xa7, 0x90, 0xf9, 0xea, 0x6b, 0xfd];
+    super::TEST_WIDE_EMITTERS.set(Some(false));
+    for d in &super::GPU_PARTICLE_EMITTERS {
+        assert!(!super::wide_by_default(d, 64));
+    }
+    super::TEST_WIDE_EMITTERS.set(Some(true));
+    for d in &super::GPU_PARTICLE_EMITTERS {
+        assert!(super::wide_by_default(d, 64));
+        assert!(!super::wide_by_default(d, 128));
+    }
+    assert!(super::GPU_PARTICLE_EMITTERS.contains(&attach_mesh));
+    assert!(!super::wide_by_default(&[0; 16], 64));
+    super::TEST_WIDE_EMITTERS.set(None);
+}

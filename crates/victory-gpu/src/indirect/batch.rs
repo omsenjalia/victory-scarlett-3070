@@ -38,7 +38,8 @@ ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);
 ByteAddressBuffer src2 : register(t2);
 ByteAddressBuffer src3 : register(t3);
-// The count, 12 bytes of nothing, then per job: source (bits 0-1), kind
+// The count, whether the pass runs after every earlier shader write (1; `Table::waited`,
+// read with CHARGE_ONCE), 8 bytes of nothing, then per job: source (bits 0-1), kind
 // (4-7), words (8-11) and the executions that read it (16-31); the
 // record's offset in the source; its place in the scratch buffer; nothing.
 ByteAddressBuffer jobs : register(t4);
@@ -59,9 +60,19 @@ uint load(uint source, uint at) {
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    // With CHARGE_ONCE everything the pass reads before the records is read at once: the count,
+    // whether it waited, this thread's job (inside the table for every thread of the pass: it
+    // has JOBS threads) and the budget as the pass begins, not each behind the one before.
     uint count = jobs.Load(0);
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
+    uint waited = 0;
+    uint seen = 0;
+    if (CHARGE_ONCE) {
+        waited = jobs.Load(4);
+        job = jobs.Load4(16 + id.x * 16);
+        seen = budget.Load(0);
+    }
     uint record[5] = {0, 0, 0, 0, 0};
     uint cost = 0;
     uint asked = 0;
@@ -73,7 +84,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
-        job = jobs.Load4(16 + id.x * 16);
+        if (!CHARGE_ONCE) {
+            job = jobs.Load4(16 + id.x * 16);
+        }
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
         for (uint w = 0; w < words; w++) {
@@ -127,10 +140,40 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = count > first ? min(64u, count - first) : 0u;
     if (gi == 0 && n > 0) {
-        uint before;
-        budget.InterlockedOr(0, 0, before);
+        uint before = seen;
+        // With CHARGE_ONCE, at most one group's jobs, and a pass that runs after every earlier
+        // shader write (`waited`: a full wait before it, so no other pass charges the budget
+        // meanwhile), this group is the only one that charges it and what it read at its start
+        // is what is there: when every record fits in what is left it adds them all with one
+        // atomic it does not wait for. Otherwise it charges as before, by compare and exchange.
+        // The budget and the records come out the same either way.
+        bool charged = false;
+        if (CHARGE_ONCE && (waited & 1u) != 0 && count <= 64u && seen < BUDGET) {
+            uint left = BUDGET - seen;
+            uint total = 0;
+            bool all_fit = true;
+            for (uint j = 0; j < n; j++) {
+                uint c = costs[j];
+                if (c > 0 && all_fit) {
+                    if (c <= left - total) {
+                        total += c;
+                    } else {
+                        all_fit = false;
+                    }
+                }
+            }
+            if (all_fit) {
+                if (total > 0) {
+                    budget.InterlockedAdd(0, total);
+                }
+                charged = true;
+            }
+        }
+        if (!charged) {
+            budget.InterlockedOr(0, 0, before);
+        }
         [allow_uav_condition]
-        while (before < BUDGET) {
+        while (!charged && before < BUDGET) {
             uint next = before;
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];
@@ -226,8 +269,19 @@ impl Table {
     /// before.
     pub(crate) unsafe fn new(at: *mut u8, base: u32, sources: [u64; SOURCES]) -> Table {
         // SAFETY: the caller's.
-        unsafe { at.cast::<u32>().write_volatile(0) };
+        unsafe {
+            at.cast::<u32>().write_volatile(0);
+            at.cast::<u32>().add(1).write_volatile(0);
+        }
         Table { at: at as usize, base, sources, ..Table::default() }
+    }
+
+    /// The pass over this table runs after every earlier shader write (a full wait before it,
+    /// [`record`] with `wait`): with `CHARGE_ONCE` a pass of one group may charge the budget by
+    /// what it read at its start.
+    pub(crate) fn waited(&mut self) {
+        // SAFETY: the table's second word ([`Table::new`]).
+        unsafe { (self.at as *mut u32).add(1).write_volatile(1) };
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`

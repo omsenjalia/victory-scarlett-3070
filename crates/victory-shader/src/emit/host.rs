@@ -1155,6 +1155,14 @@ pub enum View<'a> {
     Cbv(&'a [u32]),
     /// A buffer SRV over these dwords.
     Buffer { data: &'a [u32], stride: Stride },
+    /// A PC ray-tracing structure: a top level of these instances (a 3x4
+    /// transform and an id each, every mask bit set) of one bottom level of
+    /// these triangles (three vertices each; a NaN leaves one out).
+    /// (blackbebecomp 52c867c, for `VICTORY_RT_NATIVE`'s test.)
+    Structure {
+        triangles: &'a [[f32; 9]],
+        instances: &'a [([f32; 12], u32)],
+    },
 }
 
 /// How [`View::Buffer`] is viewed.
@@ -1182,6 +1190,20 @@ pub struct Dispatch<'a> {
 
 #[cfg(test)]
 impl Host {
+    /// Whether the device has ray queries (ray tracing tier 1.1).
+    pub fn ray_queries(&self) -> bool {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        // SAFETY: a feature query into our structure.
+        let got = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut o).cast(),
+                std::mem::size_of_val(&o) as u32,
+            )
+        };
+        got.is_ok() && o.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0
+    }
+
     /// Runs a compute pipeline and returns each UAV's contents in heap
     /// order (texels as float bits, row by row).
     pub fn dispatch(
@@ -1495,7 +1517,12 @@ impl Host {
                             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                                 Buffer: D3D12_BUFFER_UAV {
                                     NumElements: elements,
-                                    Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                                    // (A typeless format: a raw view; blackbebecomp.)
+                                    Flags: if format == DXGI_FORMAT_R32_TYPELESS {
+                                        D3D12_BUFFER_UAV_FLAG_RAW
+                                    } else {
+                                        D3D12_BUFFER_UAV_FLAG_NONE
+                                    },
                                     ..Default::default()
                                 },
                             },
@@ -1597,6 +1624,115 @@ impl Host {
                         };
                         dev.CreateShaderResourceView(&b, Some(&desc), at);
                         keep.push(b);
+                    }
+                    View::Structure {
+                        triangles,
+                        instances,
+                    } => {
+                        // A bottom level of these triangles and a top level
+                        // of these instances of it, built on this list
+                        // before the dispatch.
+                        let dev5: ID3D12Device5 = dev.cast().map_err(err)?;
+                        let l4: ID3D12GraphicsCommandList4 = list.cast().map_err(err)?;
+                        let flat: Vec<u32> = triangles
+                            .iter()
+                            .flatten()
+                            .map(|f| f.to_bits())
+                            .collect();
+                        let vb = upload(&flat)?;
+                        let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+                            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+                            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                                    Transform3x4: 0,
+                                    IndexFormat: DXGI_FORMAT_UNKNOWN,
+                                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                                    IndexCount: 0,
+                                    VertexCount: 3 * triangles.len() as u32,
+                                    IndexBuffer: 0,
+                                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                                        StartAddress: vb.GetGPUVirtualAddress(),
+                                        StrideInBytes: 12,
+                                    },
+                                },
+                            },
+                        };
+                        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                        let mut structure = |inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS| -> Result<ID3D12Resource, String> {
+                            let mut pre = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+                            dev5.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut pre);
+                            let to = make(
+                                D3D12_HEAP_TYPE_DEFAULT,
+                                &buffer(pre.ResultDataMaxSizeInBytes.next_multiple_of(65536), uav),
+                                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                            )?;
+                            let scratch = make(
+                                D3D12_HEAP_TYPE_DEFAULT,
+                                &buffer(pre.ScratchDataSizeInBytes.max(256).next_multiple_of(65536), uav),
+                                D3D12_RESOURCE_STATE_COMMON,
+                            )?;
+                            l4.BuildRaytracingAccelerationStructure(
+                                &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                                    DestAccelerationStructureData: to.GetGPUVirtualAddress(),
+                                    Inputs: *inputs,
+                                    SourceAccelerationStructureData: 0,
+                                    ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+                                },
+                                None,
+                            );
+                            l4.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                        pResource: std::mem::ManuallyDrop::new(None),
+                                    }),
+                                },
+                                ..Default::default()
+                            }]);
+                            keep.push(scratch);
+                            Ok(to)
+                        };
+                        let bottom = structure(&D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE,
+                            NumDescs: 1,
+                            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                                pGeometryDescs: &geometry,
+                            },
+                        })?;
+                        let at_bottom = bottom.GetGPUVirtualAddress();
+                        let mut words = Vec::with_capacity(16 * instances.len());
+                        for (transform, id) in instances {
+                            words.extend(transform.iter().map(|f| f.to_bits()));
+                            words.extend([id & 0xff_ffff | 0xff << 24, 0, at_bottom as u32, (at_bottom >> 32) as u32]);
+                        }
+                        let descs = upload(&words)?;
+                        let top = structure(&D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE,
+                            NumDescs: instances.len() as u32,
+                            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                                InstanceDescs: descs.GetGPUVirtualAddress(),
+                            },
+                        })?;
+                        dev.CreateShaderResourceView(
+                            None,
+                            Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_UNKNOWN,
+                                ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                                        Location: top.GetGPUVirtualAddress(),
+                                    },
+                                },
+                            }),
+                            at,
+                        );
+                        keep.extend([vb, bottom, descs, top]);
                     }
                 }
             }

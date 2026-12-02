@@ -128,6 +128,8 @@ pub(crate) struct Usage {
     pub atomic64: bool,
     /// A 64-bit float, as a result or an operand.
     pub doubles: bool,
+    /// A ray query (`VICTORY_RT_NATIVE`; blackbebecomp 52c867c).
+    pub ray_query: bool,
 }
 
 /// [`HOIST`]: instructions moved before their loop, since the start.
@@ -421,7 +423,7 @@ fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
             *a = f(*a);
             *b = f(*b);
         }
-        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) | Op::VolatileLoad(v) => *v = f(*v),
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) | Op::VolatileLoad(v) | Op::Alloca(_, v) => *v = f(*v),
         Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
             *a = f(*a);
             *b = f(*b);
@@ -1738,6 +1740,8 @@ impl Module {
             | Op::Extract(..)
             | Op::Gep(..) => Effect::Pure,
             Op::VolatileLoad(_) => Effect::Reads,
+            // (Never merged with another: each is a variable of its own.)
+            Op::Alloca(..) => Effect::Reads,
             Op::Load(p) => {
                 // A constant table reads the same whatever is stored (walk
                 // arbitrarily deep GEP chains).
@@ -2506,7 +2510,7 @@ impl Module {
                 Self::is_speculatable_pure_call(name)
             }
             // A volatile load reads memory other lanes or groups write: never moved.
-            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Phi(_) | Op::VolatileLoad(_) => false,
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Phi(_) | Op::VolatileLoad(_) | Op::Alloca(..) => false,
         }
     }
 
@@ -2906,7 +2910,9 @@ impl Module {
                 };
                 let name = self.funcs[*f as usize].name.as_str();
                 let name = name.strip_prefix("dx.op.").unwrap_or(name);
-                if name.starts_with("wave") || name.starts_with("quad") {
+                if name == "allocateRayQuery" {
+                    u.ray_query = true;
+                } else if name.starts_with("wave") || name.starts_with("quad") {
                     u.wave_ops = true;
                 } else if name == "createHandleFromHeap" {
                     match args.get(2).and_then(|&s| self.int_k(s)) {
@@ -5783,6 +5789,9 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                table_reads: None,
+                wave: Default::default(),
             };
             (shader, inst_count, loop_insts, elapsed)
         }
@@ -5884,6 +5893,9 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                table_reads: None,
+                wave: Default::default(),
             };
             (shader, inst_count, loop_insts, elapsed)
         }
@@ -6004,6 +6016,9 @@ mod tests {
                 root_srvs: lowered.root_srvs,
                 root_uavs: lowered.root_uavs,
                 root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                table_reads: None,
+                wave: Default::default(),
             };
             (shader, elapsed)
         }
@@ -6398,6 +6413,9 @@ mod tests {
                     root_srvs: lowered.root_srvs,
                     root_uavs: lowered.root_uavs,
                     root_indexed_views: Vec::new(),
+                    half_views: Vec::new(),
+                    table_reads: None,
+                    wave: Default::default(),
                 };
                 validate_dxil(&shader.dxil);
                 shader
@@ -6579,6 +6597,9 @@ mod tests {
                     root_srvs: lowered.root_srvs,
                     root_uavs: lowered.root_uavs,
                     root_indexed_views: Vec::new(),
+                    half_views: Vec::new(),
+                    table_reads: None,
+                    wave: Default::default(),
                 };
                 validate_dxil(&shader.dxil);
                 shader
@@ -6868,6 +6889,9 @@ mod tests {
                     root_srvs: Vec::new(),
                     root_uavs: Vec::new(),
                     root_indexed_views: Vec::new(),
+                    half_views: Vec::new(),
+                    table_reads: None,
+                    wave: Default::default(),
                 };
                 (shader, barriers_left)
             };
@@ -7072,6 +7096,9 @@ mod tests {
                     root_srvs: lowered.root_srvs,
                     root_uavs: lowered.root_uavs,
                     root_indexed_views: Vec::new(),
+                    half_views: Vec::new(),
+                    table_reads: None,
+                    wave: Default::default(),
                 };
                 let (_, gpu_us) =
                     dispatch_timed(&host, &wf_shader, &[0; 4], 32, 2, [4096, 1, 1], 5, 25).unwrap();

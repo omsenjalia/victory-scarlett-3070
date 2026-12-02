@@ -172,6 +172,8 @@ mod port;
 mod port_cbv;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+mod wcverify;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -208,10 +210,20 @@ mod sampled;
 pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
+/// (fxceless/blackbebecomp, `VICTORY_RT_NATIVE=1`, default off) The PC's
+/// ray-tracing structures for the title's, made on the card.
+#[cfg(windows)]
+pub mod rt;
+/// The title's ray-tracing structures read as geometry for PC structures
+/// (CPU reference of `rt`'s passes; blackbebecomp).
+pub mod rtnative;
 #[cfg(windows)]
 mod pairmiss;
 #[cfg(windows)]
 mod shadow;
+// VICTORY_WINDOWS_SPARSE / VICTORY_WINDOWS_DIRECT (fxceless/blackbebecomp 52c867c): windows on the card tile by tile
+#[cfg(windows)]
+mod sparse;
 // (Fox T) VICTORY_REFRESH_STALE=verify: the stale-page refresh's verify harness (W's hook calls it)
 mod stalecheck;
 // (Fox T) VICTORY_NAN_METER=1: NaNs and infinities counted per program where they are stored
@@ -360,7 +372,7 @@ pub use lockmeter::kernel_will_write; // (coder H) watch::writing, noted for the
 // `lockmeter::kernel_will_write` above).
 #[cfg(windows)]
 pub use shadow::{
-    title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_write_combined,
+    title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_write_combined, title_memory_write_combined_wanted,
 };
 #[cfg(windows)]
 pub use watch::{

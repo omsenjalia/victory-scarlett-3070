@@ -423,6 +423,9 @@ fn build_wave32_cs(pattern: MaskPattern, div: Divergence, op_words: &[u32]) -> H
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        half_views: Vec::new(),
+        table_reads: None,
+        wave: Default::default(),
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1108,6 +1111,9 @@ fn build_wave64_halves_cs(op_words: &[u32]) -> HostShader {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        half_views: Vec::new(),
+        table_reads: None,
+        wave: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -1488,6 +1494,9 @@ fn run_pixel_quad_edge(divergent_op: Option<[u32; 2]>) {
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        table_reads: None,
+        wave: Default::default(),
     };
     // Diagonal triangle partially covering a 16x16 target so edge quads contain helper lanes.
     let vertices: [f32; 12] = [

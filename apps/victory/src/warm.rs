@@ -415,10 +415,21 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
     let hung = AtomicBool::new(false);
     let mut made = 0;
+    // `VICTORY_WARM_WAKE=1`: the watchdog is woken when the child's output ends
+    // instead of finishing its half-second sleep (port of foxhound b20c5ed,
+    // readmet3xt-lab/foxhound); off: it sleeps on, as before.
+    let wake = std::env::var_os("VICTORY_WARM_WAKE").is_some_and(|v| v == "1");
     std::thread::scope(|s| {
-        s.spawn(|| {
-            while !over.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
+        let watchdog = s.spawn(|| {
+            while !over.load(Ordering::Acquire) {
+                if wake {
+                    std::thread::park_timeout(Duration::from_millis(500));
+                    if over.load(Ordering::Acquire) {
+                        return;
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
                 if lock(&heard).elapsed() > LONGEST {
                     hung.store(true, Ordering::Relaxed);
                     let _ = lock(&process).kill();
@@ -437,7 +448,10 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
                 each(n, ms, there == "1");
             }
         }
-        over.store(true, Ordering::Relaxed);
+        over.store(true, Ordering::Release);
+        if wake {
+            watchdog.thread().unpark();
+        }
     });
     let status = lock(&process).wait();
     let well = status.as_ref().is_ok_and(|s| s.success());

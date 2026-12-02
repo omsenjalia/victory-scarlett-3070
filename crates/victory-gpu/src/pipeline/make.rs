@@ -45,6 +45,8 @@ pub(crate) struct Pending {
     /// [`Queue::slow`] while [`compute_kept`] is on.
     was_early_compute: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// Its own wake-up, for [`wake_own`] (foxhound effe3e3).
+    completion: Completion,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -424,6 +426,7 @@ impl Pending {
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
             made: OnceLock::new(),
+            completion: Completion::default(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -499,10 +502,47 @@ impl Pending {
                 }
             }
         }
-        let (lock, done) = &DONE;
+        let (lock, done) = self.signal();
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        self.completion.notifications.fetch_add(1, Ordering::Relaxed);
         done.notify_all();
     }
+
+    /// The lock and the signal a waiter for this pipeline sleeps on: its own
+    /// with [`wake_own`], else the one all pipelines share ([`DONE`]).
+    fn signal(&self) -> (&Mutex<()>, &Condvar) {
+        if wake_own() { (&self.completion.lock, &self.completion.done) } else { (&DONE.0, &DONE.1) }
+    }
+}
+
+/// A pipeline's own lock and signal ([`wake_own`]). The result itself (a PSO or
+/// a refusal) still lives in `made`.
+#[derive(Default)]
+struct Completion {
+    lock: Mutex<()>,
+    done: Condvar,
+    #[cfg(test)]
+    notifications: AtomicU64,
+}
+
+/// `VICTORY_WAKE_OWN=1`: a made pipeline wakes only the draws waiting for it, not every
+/// draw waiting for any pipeline (port of foxhound effe3e3, readmet3xt-lab/foxhound). The
+/// readiness test (`made`), the wait budgets and the order of work are unchanged. Off
+/// unless asked: every waiter wakes at every pipeline made, as before.
+fn wake_own() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    if let Some(on) = TEST_WAKE_OWN.get() {
+        return on;
+    }
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAKE_OWN").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`wake_own`], for its thread only.
+    static TEST_WAKE_OWN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// How long a pipeline whose compile the memory guard put off waits before it
@@ -1184,7 +1224,7 @@ fn wait(p: &Pending, frame: u64) {
     if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
         boost(p, true);
     }
-    let (lock, done) = &DONE;
+    let (lock, done) = p.signal();
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
@@ -2220,6 +2260,49 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_WAKE_OWN=1` (foxhound effe3e3): another pipeline made does not wake
+    /// this waiter; its own does, and a result already there is seen without a sleep.
+    /// Off: both use the shared signal, as before.
+    #[test]
+    fn a_made_pipeline_wakes_only_its_own_waiters_when_asked() {
+        TEST_WAKE_OWN.set(Some(true));
+        let wanted = Pending::new(Vec::new(), None);
+        let other = Pending::new(Vec::new(), None);
+        assert!(!std::ptr::eq(wanted.signal().0, other.signal().0));
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (finished, results) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let wanted = &wanted;
+            s.spawn(move || {
+                TEST_WAKE_OWN.set(Some(true));
+                let (lock, done) = wanted.signal();
+                let mut held = lock.lock().unwrap();
+                let mut entered = Some(entered);
+                let began = Instant::now();
+                while wanted.made.get().is_none() && began.elapsed() < Duration::from_secs(5) {
+                    if let Some(e) = entered.take() {
+                        e.send(()).unwrap();
+                    }
+                    held = done.wait_timeout(held, Duration::from_secs(5)).unwrap().0;
+                }
+                drop(held);
+                finished.send(wanted.made.get().is_some()).unwrap();
+            });
+            waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(wanted.completion.lock.lock().unwrap());
+            other.make_with(|| None);
+            assert_eq!(other.completion.notifications.load(Ordering::Relaxed), 1);
+            assert_eq!(wanted.completion.notifications.load(Ordering::Relaxed), 0);
+            wanted.make_with(|| None);
+            assert!(results.recv_timeout(Duration::from_secs(2)).unwrap());
+            assert_eq!(wanted.completion.notifications.load(Ordering::Relaxed), 1);
+        });
+        TEST_WAKE_OWN.set(Some(false));
+        let p = Pending::new(Vec::new(), None);
+        assert!(std::ptr::eq(p.signal().0, &DONE.0));
+        TEST_WAKE_OWN.set(None);
+    }
 
     /// The slow limit is lifted once a warm library serves the run, unless
     /// forced on (`VICTORY_PIPELINE_SLOW=1`).

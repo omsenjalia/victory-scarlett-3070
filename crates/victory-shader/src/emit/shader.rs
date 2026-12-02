@@ -214,6 +214,8 @@ pub(crate) mod flags {
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
+    /// Ray queries ("ray tracing tier 1.1 features"; `VICTORY_RT_NATIVE`).
+    pub const RAY_QUERY: u64 = 1 << 25;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
@@ -691,6 +693,7 @@ impl Shader {
                 (flags::DOUBLES, used.doubles),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
+                (flags::RAY_QUERY, used.ray_query),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
             ] {
@@ -1054,6 +1057,9 @@ impl Shader {
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
+        }
+        if self.flags & flags::RAY_QUERY != 0 {
+            features |= 0x10_0000;
         }
         if self.flags & flags::SAMPLER_HEAP != 0 {
             features |= 0x400_0000;

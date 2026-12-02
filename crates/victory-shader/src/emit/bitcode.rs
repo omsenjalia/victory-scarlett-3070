@@ -167,6 +167,10 @@ enum Op {
     AtomicRmw(Rmw, V, V),
     /// Pointer, expected, new; returns `{i32, i1}`.
     CmpXchg(V, V, V),
+    /// A thread's own variable of this type (the count, an `i32` constant):
+    /// state a lowering keeps between rounds of one of the program's loops
+    /// (`VICTORY_RT_NATIVE`'s ray queries; blackbebecomp 52c867c).
+    Alloca(Ty, V),
 }
 
 #[derive(Debug, Clone)]
@@ -590,6 +594,13 @@ impl Module {
             panic!("load from a non-pointer")
         };
         self.push(block, ty, Op::Load(ptr))
+    }
+    /// A variable of type `ty` of the thread's own, in `block` (the entry
+    /// block): its address.
+    pub fn alloca(&mut self, block: usize, ty: Ty) -> V {
+        let ptr = self.ptr(ty);
+        let one = self.i32(1);
+        self.push(block, ptr, Op::Alloca(ty, one))
     }
     /// A load the optimiser and the driver must not lift out of a wait loop.
     pub fn load_volatile(&mut self, block: usize, ptr: V) -> V {
@@ -1137,6 +1148,19 @@ impl Module {
                     // The last field is the volatile bit: the wait must read again.
                     Op::VolatileLoad(p) => w.record(20, &[rel(*p), u64::from(inst.ty.0), 3, 1]),
                     Op::Store(p, v) => w.record(44, &[rel(*p), rel(*v), 3, 0]),
+                    // The allocated type, the count's type and the count by
+                    // its own number (not relative); alignment 4 (log2 + 1)
+                    // with the bit that says the first field is the
+                    // allocated type.
+                    Op::Alloca(ty, n) => w.record(
+                        19,
+                        &[
+                            u64::from(ty.0),
+                            u64::from(self.type_of(*n).0),
+                            u64::from(abs(*n)),
+                            3 | 1 << 6,
+                        ],
+                    ),
                     // Sequentially consistent, across threads.
                     Op::AtomicRmw(op, p, v) => {
                         w.record(38, &[rel(*p), rel(*v), *op as u64, 0, 6, 1])
@@ -1181,7 +1205,7 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
             f(*a);
             f(*b);
         }
-        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) | Op::VolatileLoad(v) => f(*v),
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) | Op::VolatileLoad(v) | Op::Alloca(_, v) => f(*v),
         Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
             f(*a);
             f(*b);

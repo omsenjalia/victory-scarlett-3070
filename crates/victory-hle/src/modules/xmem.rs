@@ -118,7 +118,10 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. (Its own protection
+            // says whether that part is write-combined: the 32-bit graphics heap's
+            // `0x1404`/`0x8404`/`0x2404` parts, `VICTORY_WC_SUBRANGE_NO_BACK`.)
+            note_write_combined(base as usize, size, asked);
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -183,6 +186,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+        note_write_combined(at as usize, size, asked);
     }
     // (`VICTORY_PORT_SECTION`) Reservations the title will map physical
     // pages into: where a committed section's pages go ([`port_rotate`]).
@@ -278,6 +282,15 @@ fn port_rotate(physical: &Physical, base: usize, pages: &[usize]) {
         rotated_by = k,
         "VICTORY_PORT_SECTION: a committed section's pages given offsets in the reservation's order before their first mapping"
     );
+}
+
+/// Memory the title asked for write-combined (the console's 0x400 protection bit) is noted for
+/// `victory_gpu` when it asks for that (`VICTORY_WC_SUBRANGE_NO_BACK`; after VIctory-NVIDIA
+/// 50c15a14 and ProjectLeonida/mandy f85d1790a, which notes placeholder parts too).
+fn note_write_combined(at: usize, size: usize, asked: u32) {
+    if at != 0 && size != 0 && asked & 0x400 != 0 && victory_gpu::title_memory_write_combined_wanted() {
+        victory_gpu::title_memory_write_combined(at, size);
+    }
 }
 
 /// What the title asks its memory to be (the console's protection, with the

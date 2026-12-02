@@ -134,6 +134,7 @@ pub(crate) fn spent(which: usize, from: std::time::Instant) -> std::time::Instan
 /// For the frame-rate line: where landing went, per frame.
 pub(crate) fn log(frames: f64) {
     reads::log(frames);
+    crate::wcverify::log(frames);
     touch::log(frames);
     leave::log(frames);
     let t: Vec<f64> = TAKEN.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -700,6 +701,11 @@ unsafe fn piece_at(
         blocks += done.new;
         dwords += done.dwords;
         missing += u64::from(!done.there);
+        // (`VICTORY_WC_SUBRANGE_NO_BACK=verify`) New bytes put (through either address: the title sees both).
+        if done.dwords > 0 && !copy.is_null() {
+            // SAFETY: the caller's copy, alive for the call.
+            unsafe { (*copy).wc_verify_merged(title + from, n, beside.is_none()) };
+        }
         if done.new > 0 {
             new_pages += 1;
             if beside.is_some() {
@@ -723,6 +729,7 @@ unsafe fn piece_at(
     // again now the bytes are in (`watch::landing` above notes before them).
     if direct_span.0 < direct_span.1 {
         crate::knownwrites::landed(direct_span.0, direct_span.1 - direct_span.0);
+        crate::wcverify::landed(direct_span.0, direct_span.1 - direct_span.0);
     }
     if let Some((from, to)) = span {
         notes.spans.push((from, to - from));

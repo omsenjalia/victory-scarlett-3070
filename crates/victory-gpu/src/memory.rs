@@ -740,7 +740,10 @@ impl Memory {
         if let Some(&n) = self.numbers.get(&key) {
             return Some(n);
         }
-        if self.copies.len() >= COPIES as usize {
+        // (`VICTORY_RT_NATIVE=1`) The run's last slots hold the PC ray-tracing
+        // table and structures (`victory_shader::emit::NATIVE_SLOTS`; blackbebecomp 52c867c).
+        let most = if crate::rt::on() { COPIES - victory_shader::emit::NATIVE_SLOTS } else { COPIES };
+        if self.copies.len() >= most as usize {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(COPIES, "title memory by address: no number left for another copy; its pages read zeros"));
             return None;

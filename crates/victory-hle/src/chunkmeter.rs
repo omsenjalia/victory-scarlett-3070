@@ -29,12 +29,15 @@
 //! segment, and chunks retired again with no refresh of ours over them since
 //! (`victory_gpu::chunks`).
 //!
-//! `VICTORY_CHUNK_COUNT=N` (unset: nothing; an experiment; 5-120, 64 to try):
-//! before 0x145c5ff00 runs, [0x14a943914] is raised to N when it is lower.
-//! The analyst: safe from 5 to 255, nothing sized for 32; but the title's
-//! view heap spans the segment (8,192 slots per 256 KiB chunk), so the
-//! layer's dynamic slots follow (`VICTORY_DYNAMIC_SLOTS` = N x 8,192 unless
-//! set; held under the host heap's limit, hence at most 120). Verified in the decompilation of 0x145c5ff00:
+//! `VICTORY_CHUNK_COUNT=N` (unset: nothing; an experiment; 5-255):
+//! before 0x145c5ff00 runs, [0x14a943914] is raised to N when it is lower;
+//! when it is not lower the log says so (this build's config asks for 216 x
+//! 128 KiB, so N <= 216 does nothing). The analyst: safe from 5 to 255 (the
+//! per-thread quota keeps counts in bytes), nothing sized for 32. The
+//! layer's dynamic slots no longer follow N (ghidra-thin 5.C.2; it assumed
+//! 256 KiB chunks and 32 of them): `VICTORY_DYNAMIC_SLOTS` alone sets them.
+//! Watch "title slots past the host's read null" (must stay 0): the title's
+//! view heap spans the segment. Verified in the decompilation of 0x145c5ff00:
 //! the count is read there (0 means 32), the chunk size from [0x14a943910]
 //! (0 means 256 KiB, rounded up to 64 KiB), and the arena's segment for them
 //! is made for count x size bytes (0x141e86440); the count is then kept at
@@ -69,6 +72,12 @@ const ENTRY_SITES: [usize; 2] = [0x043c_3f6e, 0x043c_458c];
 /// (F21) The list close's chunk hand-over: `push r14; push rsi; push rdi; push rbp; push rbx`.
 const HAND_OVER: usize = 0x0247_49d0;
 const HAND_OVER_PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+/// (ghidra-thin 5.C.3) The job submit's retirement (0x1401f6130 -> here),
+/// the Subrender jobs' chunks: same arguments as [`HAND_OVER`] (rcx stream,
+/// rdx open list via +0x30, r8 retired list via +0x38, r9 token).
+/// `push r15; push r14; push rsi; push rdi; push rbx`.
+const JOB_RETIRE: usize = 0x01f7_5eb0;
+const JOB_RETIRE_PROLOGUE: [u8; 7] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53];
 /// (F21) The segment: CPU base, chunk bytes, segment bytes (u64 each).
 const SEG_BASE: usize = 0x075d_f140;
 const SEG_CHUNK: usize = 0x075d_f160;
@@ -82,8 +91,9 @@ static AFTER: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// (F20) Since the last line: serial entries, their us, jobs, their us.
 static ENTRIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// (F21) Since the last line: hand-overs, open chunks named, odd lists.
-static HANDED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// (F21) Since the last line: hand-overs, open chunks named, odd lists, job
+/// retirements (0x141f75eb0).
+static HANDED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 thread_local! {
     /// Return addresses taken, with the site (0, 1; 2 the quota) and when.
@@ -94,8 +104,22 @@ fn meter_on() -> bool {
     std::env::var_os("VICTORY_CHUNK_METER").is_some_and(|v| v == "1")
 }
 
+/// The most chunks: the per-thread quota keeps counts in bytes (ghidra-thin 4).
+const MOST_CHUNKS: u32 = 255;
+
 fn count_asked() -> Option<u32> {
-    std::env::var("VICTORY_CHUNK_COUNT").ok().and_then(|v| v.trim().parse::<u32>().ok()).map(|n| n.clamp(5, 120))
+    std::env::var("VICTORY_CHUNK_COUNT").ok().and_then(|v| v.trim().parse::<u32>().ok()).map(clamp_count)
+}
+
+fn clamp_count(n: u32) -> u32 {
+    n.clamp(5, MOST_CHUNKS)
+}
+
+/// What the setup is to read: `asked` if more than the config's `was` (0:
+/// the code's 32), else `None` (the config's count stays).
+fn raised(was: u32, asked: u32) -> Option<u32> {
+    let now = if was == 0 { 32 } else { was };
+    (asked > now).then_some(asked)
 }
 
 unsafe extern "C" fn sleep_called(regs: *mut Regs) {
@@ -128,8 +152,19 @@ fn read_u64(at: u64) -> Option<u64> {
 unsafe extern "C" fn hand_over_entered(regs: *mut Regs) {
     // SAFETY: the thunk's saved registers.
     let (open, retired) = unsafe { ((*regs).rdx, (*regs).r8) };
+    handed(0, open, retired);
+}
+
+unsafe extern "C" fn job_retire_entered(regs: *mut Regs) {
+    // SAFETY: the thunk's saved registers.
+    let (open, retired) = unsafe { ((*regs).rdx, (*regs).r8) };
+    handed(3, open, retired);
+}
+
+/// A hand-over of chunks (`which`: 0 list close, 3 job retirement).
+fn handed(which: usize, open: u64, retired: u64) {
     let _ = std::panic::catch_unwind(|| {
-        HANDED[0].fetch_add(1, Ordering::Relaxed);
+        HANDED[which].fetch_add(1, Ordering::Relaxed);
         // (Fox port C2, `VICTORY_CHUNK_FINAL`) The segment is read here too:
         // the gpu side needs it before the first line of the meter.
         if victory_gpu::chunks::final_on() {
@@ -208,12 +243,18 @@ unsafe extern "C" fn setup_entered(_regs: *mut Regs) {
     let at = (BASE.load(Ordering::Relaxed) + ASKED) as *mut u32;
     // SAFETY: the title's .data (writable), a u32 of the image.
     let was = unsafe { at.read_volatile() };
-    let now = if was == 0 { 32 } else { was };
-    if n > now {
-        // SAFETY: as above.
-        unsafe { at.write_volatile(n) };
+    match raised(was, n) {
+        Some(n) => {
+            // SAFETY: as above.
+            unsafe { at.write_volatile(n) };
+            tracing::info!(was, asked = n, "F19: chunk count raised for the arena's setup (VICTORY_CHUNK_COUNT; 0 = the code's 32)");
+        }
+        None => tracing::warn!(
+            was,
+            asked = n,
+            "F19: VICTORY_CHUNK_COUNT is not above the config's chunk count (0 = the code's 32): the config's count stays (the switch only raises)"
+        ),
     }
-    tracing::info!(was, asked = n, "F19: chunk count asked of the arena's setup (VICTORY_CHUNK_COUNT; 0 = the code's 32)");
 }
 
 fn global(rva: usize) -> u32 {
@@ -271,10 +312,11 @@ fn line_thread() {
             let h: Vec<f64> = HANDED.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64).collect();
             let k = victory_gpu::chunks::take().map(|v| v as f64);
             tracing::info!(
-                "F21 arena chunks per frame (VICTORY_CHUNK_METER=1): list closes {:.1}, chunks still open named {:.1}, chunks retired {:.1} ({:.2} MB final at \
+                "F21 arena chunks per frame (VICTORY_CHUNK_METER=1): list closes {:.1}, job retirements 0x141f75eb0 {:.1}, chunks still open named {:.1}, chunks retired {:.1} ({:.2} MB final at \
                  close), outside the segment {:.1}, odd lists {:.1}; our refreshes from the segment {:.2} MB in {:.1} refreshes; chunk reused before read \
                  (retired again with no refresh of ours over it since) {:.2}; segment {:#x} + {} MB, chunk {} KiB",
                 h[0] / frames,
+                h[3] / frames,
                 h[1] / frames,
                 k[0] / frames,
                 k[1] / 1048576.0 / frames,
@@ -298,6 +340,10 @@ fn line_thread() {
 pub unsafe fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
     let _ = PREFERRED;
+    // (ghidra-thin 5.A) `VICTORY_TITLE_WAKE=1` replaces the Sleep(1) calls
+    // and meters them itself; then the meter leaves those sites alone.
+    // SAFETY: the caller's promise.
+    let woken = unsafe { crate::titlewake::install(base) };
     if count_asked().is_some() {
         // SAFETY: the caller's promise; `hook_entry` checks the prologue.
         match unsafe { callhook::hook_entry(base + SETUP, &SETUP_PROLOGUE, setup_entered) } {
@@ -324,6 +370,10 @@ pub unsafe fn install(base: usize) {
     AFTER[0].store(a, Ordering::Relaxed);
     AFTER[1].store(b, Ordering::Relaxed);
     for site in SLEEP_SITES {
+        if woken {
+            tracing::info!("F19: Sleep(1) sites left to VICTORY_TITLE_WAKE (its line meters them)");
+            break;
+        }
         // SAFETY: the caller's promise; `redirect_call` checks the call.
         match unsafe { callhook::redirect_call(base + site, base + SLEEP_TARGET, sleep_called) } {
             Ok(()) => tracing::info!(at = format_args!("{:#x}", PREFERRED + site), "F19: Sleep(1) site hooked (VICTORY_CHUNK_METER=1)"),
@@ -343,9 +393,33 @@ pub unsafe fn install(base: usize) {
         Err(e) => tracing::warn!(error = %e, "F21: chunk hand-over hook not installed: the bytes differ (another build?)"),
     }
     // SAFETY: as above.
+    match unsafe { callhook::hook_entry(base + JOB_RETIRE, &JOB_RETIRE_PROLOGUE, job_retire_entered) } {
+        Ok(()) => tracing::info!("F21: job retirement 0x141f75eb0 hooked (VICTORY_CHUNK_METER=1)"),
+        Err(e) => tracing::warn!(error = %e, "F21: job retirement hook not installed: the bytes differ (another build?)"),
+    }
+    // SAFETY: as above.
     match unsafe { callhook::hook_entry(base + QUOTA, &QUOTA_PROLOGUE, quota_entered) } {
         Ok(()) => tracing::info!("F19: quota wait 0x140037a50 hooked (VICTORY_CHUNK_METER=1)"),
         Err(e) => tracing::warn!(error = %e, "F19: quota wait hook not installed: the bytes differ (another build?)"),
     }
     line_thread();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_chunk_count_is_clamped_to_a_byte_and_only_raises() {
+        assert_eq!(clamp_count(1), 5);
+        assert_eq!(clamp_count(255), 255);
+        assert_eq!(clamp_count(1000), 255);
+        // This build's config: 216. Asking 64 leaves it, 255 raises it.
+        assert_eq!(raised(216, 64), None);
+        assert_eq!(raised(216, 216), None);
+        assert_eq!(raised(216, 255), Some(255));
+        // 0 is the code's 32.
+        assert_eq!(raised(0, 32), None);
+        assert_eq!(raised(0, 64), Some(64));
+    }
 }

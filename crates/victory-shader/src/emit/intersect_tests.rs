@@ -1097,3 +1097,112 @@ fn flat_global_stores_and_atomics_fence_uavs_at_group_barriers_across_waves() {
     }
     assert_eq!(ran, 2, "expected both hardware and WARP SM 6.6 devices");
 }
+
+/// (Ported from fxceless/blackbebecomp 52c867c.)
+/// The node test answered by the PC's ray tracing (`VICTORY_RT_NATIVE=1`,
+/// [`lower::intersect`]'s `bvh_native`), on the card: one query a thread
+/// against a PC structure of two instances of four triangle places (one of
+/// them left out), found through the host's table by the root node's title
+/// address. A thread runs the instruction once, so this is the first answer
+/// of a walk: the candidate's instance node and the root again for a ray
+/// that meets a triangle, nothing for one that meets none, for a root the
+/// table does not have, and for a ray the PC may not trace; a triangle
+/// asked for with no walk under way is a miss.
+#[test]
+fn the_node_test_answered_by_the_pc_gives_the_candidate_s_instance_node() {
+    use super::lower::intersect::{TEST_NATIVE, TEST_NATIVE_BASE};
+    TEST_NATIVE.set(true);
+    TEST_NATIVE_BASE.set(2);
+    let built = build(true, WHOLE);
+    TEST_NATIVE.set(false);
+    let (shader, _) = built.expect("the program lowers");
+    // The root node of the title's structure: at this address, a 32-bit box.
+    const ROOT_AT: u64 = 0x7_1234_5600;
+    const ROOT: u32 = 0x45;
+    const ELEMENTS: u32 = 0x30;
+    let mut table = vec![0u32; 4 + 4 * 8];
+    table[4..8].copy_from_slice(&[ROOT_AT as u32 | 5, (ROOT_AT >> 32) as u32, ROOT, ELEMENTS]);
+    let corner = |x: f32| [x, 0.0, 0.0, x + 1.0, 0.0, 0.0, x, 1.0, 0.0];
+    let left_out = [f32::NAN; 9];
+    let triangles = [corner(0.0), left_out, corner(2.0), corner(4.0)];
+    let at = |y: f32| [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, 0.0];
+    let instances = [(at(0.0), 100), (at(10.0), 200)];
+    let down = |x: f32, y: f32| Ray::new([x, y, 5.0], [0.0, 0.0, -1.0], 100.0);
+    let root = (ROOT_AT >> 3) | 5;
+    let mut bad = down(0.25, 0.25);
+    bad.origin[0] = f32::NAN;
+    // (pointer, ray, what the instruction gives)
+    let none = [bvh::NONE; 4];
+    let miss = bvh::MISS.map(f32::to_bits);
+    let instance = |n: u32| [(ELEMENTS + 2 * n) << 3 | 6, ROOT, bvh::NONE, bvh::NONE];
+    let cases: Vec<(u64, Ray, [u32; 4])> = vec![
+        (root, down(0.25, 0.25), instance(0)),
+        (root, down(2.25, 10.25), instance(1)),
+        (root, down(4.25, 0.25), instance(0)),
+        (root, down(7.0, 0.25), none),
+        // The place left out is no triangle of the PC's.
+        (root, down(0.75, 0.75), none),
+        (root + 8, down(0.25, 0.25), none),
+        (root, bad, none),
+        ((ROOT_AT >> 3) + 16, down(0.25, 0.25), miss),
+        ((ROOT_AT >> 3) + 16 | 6, down(0.25, 0.25), miss),
+    ];
+    let mut data = vec![0u32; (NODES / 4) as usize];
+    for (t, (pointer, ray, _)) in cases.iter().enumerate() {
+        let r = &mut data[t * (RECORD / 4) as usize..][..13];
+        (r[0], r[1]) = (*pointer as u32, (*pointer >> 32) as u32);
+        r[2] = ray.extent.to_bits();
+        for a in 0..3 {
+            r[3 + a] = ray.origin[a].to_bits();
+            r[6 + a] = ray.direction[a].to_bits();
+            r[9 + a] = ray.inverse[a].to_bits();
+        }
+        r[12] = 1;
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    };
+    if !host.ray_queries() {
+        eprintln!("the device has no inline ray tracing; skipped");
+        return;
+    }
+    let (root_signature, pso) = host
+        .compute_pipeline(&shader)
+        .unwrap_or_else(|e| panic!("compute_pipeline failed: {e}"));
+    let out = host
+        .dispatch(
+            &root_signature,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(vec![0; 5]))],
+                views: &[
+                    View::Buffer {
+                        data: &data,
+                        stride: Stride::Raw,
+                    },
+                    View::RawUav(4 * THREADS),
+                    View::TypedUav {
+                        data: &table,
+                        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                        elem_bytes: 4,
+                    },
+                    View::Structure {
+                        triangles: &triangles,
+                        instances: &instances,
+                    },
+                ],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+    for t in 0..THREADS as usize {
+        let want = cases.get(t).map_or(BEFORE, |c| c.2);
+        let got = &out[0][4 * t..4 * t + 4];
+        assert_eq!(got, want, "thread {t}: got {got:x?}, want {want:x?}");
+    }
+}
