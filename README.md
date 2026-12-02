@@ -1,5 +1,21 @@
 # victory-scarlett-3070, merged build
 
+## Synced to `Op-lite/victory-scarlett` at `15a0b2b2` (2026-12-02)
+
+The OP-lite source in `upstream/OP-lite/source` (`15a0b2b2`, 2026-12-01, "all adopted fixes on, ray tracing off")
+is merged in on top of the `6bdbc030` merge, with `ad4305c` as the base: 55 files, about 11.4k added lines, no
+conflicts. Upstream's two days add native ray-tracing structures (`VICTORY_RT_NATIVE`, with `rt.rs`, `rtnative.rs`
+and the `XboxBvhBuilder` wrapper), sparse windows and direct windows (`VICTORY_WINDOWS_SPARSE` / `_DIRECT`, off),
+the write-combined verification mode (`VICTORY_WC_SUBRANGE_NO_BACK=verify`), descriptor-heap spans
+(`VICTORY_INDEX_HEAP_SPANS`, off), cross copies (`VICTORY_CROSS_COPY`, off), the title's sleeps and present tokens
+(`VICTORY_TITLE_WAKE` / `VICTORY_TOKEN_METER`, off), and the shader side that goes with them (`emit/intersect.rs`,
+`lower`, `bitcode/opt`, Wave64 tests). The raytracing and sparse paths are off by default, so the 3070 build's
+frame path is the same as before.
+
+Nothing of this fork's code was replaced. `land.rs` was the only file both sides touched and it keeps both: our
+read-back counters and per-frame lines, and upstream's `wcverify` calls. The watchdog module, the loader changes and
+both 3070 launchers are byte-identical to the previous merge. `cargo check --workspace --locked` passes.
+
 ## Ported from `Op-lite/victory-scarlett` at `6bdbc030` (2026-12-01)
 
 The engine code is now the tree of the OP-lite build's own source (`6bdbc030`, 2026-11-29, "all adopted fixes
@@ -251,6 +267,29 @@ All settings are environment variables read at start; `scripts\play-scarlett.ps1
   each run instead. `VICTORY_TABLE_NAMED_ONLY=1`: a new descriptor table gets only the slots its program can read
   (about 27,000 slots a frame less; check mode found none missing). `VICTORY_QUEUE_MARKS=1`: texture-queue notes
   that change nothing leave its lock alone (about 14,000 a frame).
+
+## This machine: an RTX 3050 6 GB laptop, not the 4080 above
+
+The runs logged in `runs/` are on an RTX 3050 6 GB Laptop GPU in Xbox Series S mode. Over the world ticks of the
+longest sessions (medians: 562, 285 and 83 used ticks) it is 107-134 ms a frame, 7.5-9.3 fps: preparing 60-74 ms
+(copies 27-36 ms for 24-32 MB, textures 3.5-4.6 ms for 29-35 MB), copying back 16-20 ms. Those two together are
+71-76 % of the frame, and the card still reports itself 84-92 % busy, so this is not the idle card the 4080 notes
+describe: both sides are near their limit and a frame cannot be shorter than the slower of them.
+
+30-35 fps is therefore a frame-generation figure here, not a rendered one. `scripts\play-lowspec.ps1` is the
+harness: four profiles that differ in one group of switches each, so a run of each says what that group is worth.
+
+| profile | what it adds |
+|---|---|
+| A | the settings above, no new switches |
+| B | `VICTORY_GPU_RO_SKIP`, `VICTORY_PASSES_HOT`, `VICTORY_BACK_LAZY`, `VICTORY_BACK_ON_TOUCH` |
+| C | `VICTORY_LEVELS_ON_DEMAND`, `VICTORY_THIN` (video memory) |
+| D | C, run through `victory play --series-s --fg-type fsr --framegen 2`: 1280x720 inside, then FSR 3 doubling |
+
+e.g. `scripts\play-lowspec.ps1 -Game <game_scarlett_master.exe> -Profile B`, same save and place each time; each
+run prints where its frame went through `tools/measure.py`, which can also be pointed at any older log. `-Warm`
+translates every shader and makes every pipeline the earlier runs drew with, which is what removes the hundreds of
+pipelines being made inside a frame and the draws dropped for want of one.
 
 ## What was added to cool_fox
 

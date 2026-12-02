@@ -99,3 +99,5 @@ game-folder.txt
 
 # The download folder this source came from
 /OP-lite/
+# Local downloads of the upstream trees this fork is synced from (never committed)
+/upstream/
