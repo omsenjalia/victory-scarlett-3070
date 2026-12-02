@@ -1,0 +1,1 @@
+Play-LowSpec.cmd A "C:\Users\Om Senjalia\Desktop\games\game-files\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe"

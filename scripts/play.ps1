@@ -132,7 +132,7 @@ foreach ($candidate in $given) {
     }
 }
 if (-not $gameDir) {
-    Say 'The title was not found. Say where your dump is once:' Black
+    Say 'The title was not found. Say where your dump is once:' Red
     Say '  start.cmd 1 "D:\Games\MyDump"        (the folder with game_scarlett_master.exe)' Cyan
     Say 'or put that folder on the first line of game_dir.txt next to start.cmd.' Cyan
     exit 1
@@ -149,8 +149,6 @@ if (-not $Victory) {
     }
 }
 if (-not (Test-Path -LiteralPath $Victory -PathType Leaf) -or $ForceBuild) {
-    $profile = if ($Build -eq 'release') { 'release' } elseif ($Build -eq 'diag') { 'diag' } elseif ($Build -eq 'diagfast') { 'diagfast' } else { 'release' }
-    $features = if ($Build -in 'diag', 'diagfast') { '--features diagnostics' } else { '' }
     Say "Building victory.exe ($Build)..." Cyan
     $vs = @()
     # find vcvars64.bat
@@ -175,7 +173,7 @@ if (-not (Test-Path -LiteralPath $Victory -PathType Leaf) -or $ForceBuild) {
                 elseif ($Build -eq 'diag') { 'build --locked --profile diag -p victory --features diagnostics' }
                 elseif ($Build -eq 'diagfast') { 'build --locked --profile diagfast -p victory --features diagnostics' }
                 else { 'build --release --locked -p victory' }
-    $buildCmd = "call \"$vcvars\" && cargo $cargoArgs"
+    $buildCmd = "call `"$vcvars`" && cargo $cargoArgs"
     $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', $buildCmd -WorkingDirectory $repo -NoNewWindow -Wait -PassThru
     if ($proc.ExitCode -ne 0) {
         Say "Build failed (exit $($proc.ExitCode))." Red
@@ -187,7 +185,7 @@ if (-not (Test-Path -LiteralPath $Victory -PathType Leaf) -or $ForceBuild) {
 if (-not (Test-Path -LiteralPath $Victory -PathType Leaf)) {
     $Victory = Join-Path $repo "target\$Build\victory.exe"
     if (-not (Test-Path -LiteralPath $Victory -PathType Leaf)) {
-        Say "No victory.exe at target\$Build after the build. Build by hand:" Black
+        Say "No victory.exe at target\$Build after the build. Build by hand:" Red
         Say '  cargo build --release --locked -p victory' Cyan
         exit 1
     }

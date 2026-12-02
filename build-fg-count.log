@@ -1,0 +1,1179 @@
+warning: function `unwind_copy` is never used
+   --> crates\victory-loader\src\crash.rs:804:15
+    |
+804 | pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mut Vec<u64>) {
+    |               ^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `PAIR_MEETINGS`
+ --> crates\victory-shader\src\emit\lower\analysis.rs:6:28
+  |
+6 |     MASK_ELSEWHERE, NEEDS, PAIR_MEETINGS, Why, has_memory_or_export_side_effect,
+  |                            ^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `analysis::lane_regions`
+   --> crates\victory-shader\src\emit\lower.rs:797:25
+    |
+797 | pub(in crate::emit) use analysis::lane_regions;
+    |                         ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `wave_local`
+   --> crates\victory-shader\src\emit\lower.rs:802:46
+    |
+802 |     needs_every_lane, set_needs, take_needs, wave_local, wide_fallback_skipped,
+    |                                              ^^^^^^^^^^
+
+warning: unused variable: `c`
+    --> crates\victory-shader\src\emit\lower.rs:2607:25
+     |
+2607 |                     let c = self.cur;
+     |                         ^ help: if this is intentional, prefix it with an underscore: `_c`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unreachable pattern
+    --> crates\victory-shader\src\emit\lower.rs:8410:13
+     |
+8357 |             "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+     |             --------------------------------------------------------------- matches all the relevant values
+...
+8410 |             "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+     |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no value can reach this
+     |
+     = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `too_wide` is never used
+    --> crates\victory-shader\src\emit\mod.rs:2375:4
+     |
+2375 | fn too_wide(wave: Option<u32>) -> bool {
+     |    ^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `active_f64_sum` is never used
+    --> crates\victory-shader\src\emit\lower.rs:2710:8
+     |
+1692 | impl<'a> Lower<'a> {
+     | ------------------ method in this implementation
+...
+2710 |     fn active_f64_sum(
+     |        ^^^^^^^^^^^^^^
+
+warning: enum `Wave` is never used
+   --> crates\victory-shader\src\emit\lower\analysis.rs:601:6
+    |
+601 | enum Wave {
+    |      ^^^^
+
+warning: function `wave_local` is never used
+   --> crates\victory-shader\src\emit\lower\analysis.rs:628:24
+    |
+628 | pub(in crate::emit) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'static str)> {
+    |                        ^^^^^^^^^^
+
+warning: `victory-loader` (lib) generated 1 warning
+warning: `victory-shader` (lib) generated 9 warnings (run `cargo fix --lib -p victory-shader` to apply 4 suggestions)
+warning: unused import: `Ordering`
+   --> crates\victory-gpu\src\ambient.rs:140:40
+    |
+140 |     use std::sync::atomic::{AtomicU64, Ordering};
+    |                                        ^^^^^^^^
+    |
+    = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `std::sync::atomic::Ordering::Relaxed`
+     --> crates\victory-gpu\src\host.rs:15703:13
+      |
+15703 |         use std::sync::atomic::Ordering::Relaxed;
+      |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `AtomicBool`
+  --> crates\victory-gpu\src\shader_cache.rs:14:25
+   |
+14 | use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+   |                         ^^^^^^^^^^
+
+warning: unused variable: `ts`
+    --> crates\victory-gpu\src\draw.rs:8417:9
+     |
+8417 |         ts: &mut TableSplit,
+     |         ^^ help: if this is intentional, prefix it with an underscore: `_ts`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unreachable pattern
+  --> crates\victory-gpu\src\host\font.rs:55:9
+   |
+48 |         b'%' => [0b11000, 0b11001, 0b00010, 0b00100, 0b01000, 0b10011, 0b00011],
+   |         ---- matches all the relevant values
+...
+55 |         b'%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
+   |         ^^^^ no value can reach this
+   |
+   = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `started`
+     --> crates\victory-gpu\src\host.rs:15167:13
+      |
+15167 |         let started = std::time::Instant::now();
+      |             ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_started`
+
+warning: unused variable: `busy`
+    --> crates\victory-gpu\src\resource.rs:4404:21
+     |
+4404 |         let (reset, busy) = crate::descriptor::evict_slots(at, &slots[&at]);
+     |                     ^^^^ help: if this is intentional, prefix it with an underscore: `_busy`
+
+warning: unused variable: `pipeline`
+    --> crates\victory-gpu\src\shadow.rs:6362:86
+     |
+6362 |     fn shader_writes_part(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
+     |                                                                                      ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_pipeline`
+
+warning: variable does not need to be mutable
+    --> crates\victory-gpu\src\shadow.rs:7593:13
+     |
+7593 |         let mut spared = crate::knownwrites::spared(&pages, from, to);
+     |             ----^^^^^^
+     |             |
+     |             help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> crates\victory-gpu\src\shadow.rs:7602:13
+     |
+7602 |         let mut stale: Vec<(usize, usize)> = Vec::new();
+     |             ----^^^^^
+     |             |
+     |             help: remove this `mut`
+
+warning: unused variable: `adapter`
+    --> crates\victory-gpu\src\streamline.rs:1031:10
+     |
+1031 |     let (adapter, _) = game_adapter()?;
+     |          ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_adapter`
+
+warning: multiple variants are never constructed
+   --> crates\victory-gpu\src\drawmeter.rs:37:5
+    |
+ 35 | pub(crate) enum C {
+    |                 - variants in this enum
+ 36 |     /// Binds (`State::bind`): the "per draw" divisor.
+ 37 |     Binds,
+    |     ^^^^^
+...
+ 41 |     TableCbv,
+    |     ^^^^^^^^
+ 42 |     TableCbvBytes,
+    |     ^^^^^^^^^^^^^
+ 43 |     TableCbvNs,
+    |     ^^^^^^^^^^
+...
+ 47 |     TableCbvRepeat,
+    |     ^^^^^^^^^^^^^^
+ 48 |     TableCbvRepeatBytes,
+    |     ^^^^^^^^^^^^^^^^^^^
+ 49 |     /// Of them, at a title address on 256 bytes.
+ 50 |     TableCbvAligned,
+    |     ^^^^^^^^^^^^^^^
+...
+ 54 |     RootViews,
+    |     ^^^^^^^^^
+ 55 |     RootCbvOff,
+    |     ^^^^^^^^^^
+ 56 |     RootFillNew,
+    |     ^^^^^^^^^^^
+ 57 |     RootFillShared,
+    |     ^^^^^^^^^^^^^^
+ 58 |     RootFillBytes,
+    |     ^^^^^^^^^^^^^
+ 59 |     RootNs,
+    |     ^^^^^^
+ 60 |     /// Allocations made inside list calls (recording threads), and bytes.
+ 61 |     Allocs,
+    |     ^^^^^^
+ 62 |     AllocBytes,
+    |     ^^^^^^^^^^
+...
+ 67 |     DedupNs,
+    |     ^^^^^^^
+...
+ 79 |     RestTables,
+    |     ^^^^^^^^^^
+ 80 |     RestSlots,
+    |     ^^^^^^^^^
+ 81 |     RestCbvSlots,
+    |     ^^^^^^^^^^^^
+ 82 |     RestCbv0,
+    |     ^^^^^^^^
+ 83 |     RestCbv1,
+    |     ^^^^^^^^
+ 84 |     RestCbv2,
+    |     ^^^^^^^^
+ 85 |     RestCbv3,
+    |     ^^^^^^^^
+ 86 |     RestCbv4,
+    |     ^^^^^^^^
+ 87 |     RestLists,
+    |     ^^^^^^^^^
+ 88 |     RestFirst,
+    |     ^^^^^^^^^
+ 89 |     RestRepeat,
+    |     ^^^^^^^^^^
+ 90 |     RestRepeatSlots,
+    |     ^^^^^^^^^^^^^^^
+ 91 |     RestRepeatEpoch,
+    |     ^^^^^^^^^^^^^^^
+ 92 |     RestRepeatNoCbv,
+    |     ^^^^^^^^^^^^^^^
+ 93 |     RestSameAsLast,
+    |     ^^^^^^^^^^^^^^
+...
+101 |     MlCalls,
+    |     ^^^^^^^
+102 |     MlSampled,
+    |     ^^^^^^^^^
+103 |     MlHits,
+    |     ^^^^^^
+104 |     MlMisses,
+    |     ^^^^^^^^
+105 |     MlTwinCopies,
+    |     ^^^^^^^^^^^^
+106 |     MlTwinCleared,
+    |     ^^^^^^^^^^^^^
+107 |     MlClears,
+    |     ^^^^^^^^
+108 |     MlClearedViews,
+    |     ^^^^^^^^^^^^^^
+109 |     MlTls,
+    |     ^^^^^
+110 |     MlLookup,
+    |     ^^^^^^^^
+111 |     MlViewAt,
+    |     ^^^^^^^^
+112 |     MlMake,
+    |     ^^^^^^
+113 |     MlBefore,
+    |     ^^^^^^^^
+114 |     MlCopy,
+    |     ^^^^^^
+115 |     MlAfter,
+    |     ^^^^^^^
+...
+123 |     ViewsReads,
+    |     ^^^^^^^^^^
+124 |     ViewsWaited,
+    |     ^^^^^^^^^^^
+125 |     ViewsWaitNs,
+    |     ^^^^^^^^^^^
+...
+128 |     ReadySkips,
+    |     ^^^^^^^^^^
+129 |     ReadyRuns,
+    |     ^^^^^^^^^
+...
+134 |     ShOtherFrame,
+    |     ^^^^^^^^^^^^
+135 |     ShOtherBefore,
+    |     ^^^^^^^^^^^^^
+136 |     ShSelf,
+    |     ^^^^^^
+...
+144 |     CtOtherFrame,
+    |     ^^^^^^^^^^^^
+145 |     CtSelfFrame,
+    |     ^^^^^^^^^^^
+146 |     CtBefore,
+    |     ^^^^^^^^
+147 |     CtNew,
+    |     ^^^^^
+...
+162 |     BsSampled,
+    |     ^^^^^^^^^
+163 |     BsFind,
+    |     ^^^^^^
+164 |     BsHome,
+    |     ^^^^^^
+165 |     BsDesc,
+    |     ^^^^^^
+166 |     BsCreate,
+    |     ^^^^^^^^
+    |
+    = note: `C` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: variants `TableKey`, `FreshTables`, `EntryMemo`, `ListViews`, and `ViewMemo` are never constructed
+   --> crates\victory-gpu\src\drawmeter.rs:177:5
+    |
+175 | pub(crate) enum H {
+    |                 - variants in this enum
+176 |     /// `State::tables`: a table's key, its records (12 bytes a slot) folded.
+177 |     TableKey,
+    |     ^^^^^^^^
+178 |     /// `State::fresh_tables` lookups and inserts ((u64, u32, u64) keys).
+179 |     FreshTables,
+    |     ^^^^^^^^^^^
+...
+182 |     EntryMemo,
+    |     ^^^^^^^^^
+183 |     /// `ListViews::made` lookups (12-byte records), per lookup.
+184 |     ListViews,
+    |     ^^^^^^^^^
+185 |     /// `State::view_memo` (address, kind).
+186 |     ViewMemo,
+    |     ^^^^^^^^
+    |
+    = note: `H` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: constant `HASH_NAMES` is never used
+   --> crates\victory-gpu\src\drawmeter.rs:192:7
+    |
+192 | const HASH_NAMES: [&str; HASH_SITES] = [
+    |       ^^^^^^^^^^
+
+warning: constant `LOCK_NAMES` is never used
+   --> crates\victory-gpu\src\drawmeter.rs:220:7
+    |
+220 | const LOCK_NAMES: [&str; LOCK_SITES] =
+    |       ^^^^^^^^^^
+
+warning: constant `KIND_NAMES` is never used
+   --> crates\victory-gpu\src\drawmeter.rs:242:7
+    |
+242 | const KIND_NAMES: [&str; KINDS] =
+    |       ^^^^^^^^^^
+
+warning: function `add` is never used
+   --> crates\victory-gpu\src\drawmeter.rs:316:15
+    |
+316 | pub(crate) fn add(c: C, by: u64) {
+    |               ^^^
+
+warning: struct `Split` is never constructed
+   --> crates\victory-gpu\src\drawmeter.rs:331:19
+    |
+331 | pub(crate) struct Split(Option<std::time::Instant>);
+    |                   ^^^^^
+
+warning: constant `SPLIT_SAMPLE` is never used
+   --> crates\victory-gpu\src\drawmeter.rs:333:7
+    |
+333 | const SPLIT_SAMPLE: u32 = 8;
+    |       ^^^^^^^^^^^^
+
+warning: associated items `sampled_as`, `sampled`, and `lap` are never used
+   --> crates\victory-gpu\src\drawmeter.rs:338:19
+    |
+335 | impl Split {
+    | ---------- associated items in this implementation
+...
+338 |     pub(crate) fn sampled_as(sampled: C) -> Split {
+    |                   ^^^^^^^^^^
+...
+355 |     pub(crate) fn sampled() -> Split {
+    |                   ^^^^^^^
+...
+372 |     pub(crate) fn lap(&mut self, part: C) {
+    |                   ^^^
+
+warning: function `in_call` is never used
+   --> crates\victory-gpu\src\drawmeter.rs:383:15
+    |
+383 | pub(crate) fn in_call() -> bool {
+    |               ^^^^^^^
+
+warning: constant `SAMPLE` is never used
+   --> crates\victory-gpu\src\drawmeter.rs:388:7
+    |
+388 | const SAMPLE: u32 = 16;
+    |       ^^^^^^
+
+warning: function `hashed` is never used
+   --> crates\victory-gpu\src\drawmeter.rs:393:15
+    |
+393 | pub(crate) fn hashed(site: H, bytes: u64, hash: impl FnOnce() -> u64) {
+    |               ^^^^^^
+
+warning: function `hash_with` is never used
+   --> crates\victory-gpu\src\drawmeter.rs:422:15
+    |
+422 | pub(crate) fn hash_with<S: std::hash::BuildHasher + Default, K: std::hash::Hash>(key: &K) -> u64 {
+    |               ^^^^^^^^^
+
+warning: function `call_begins` is never used
+   --> crates\victory-gpu\src\drawmeter.rs:454:15
+    |
+454 | pub(crate) fn call_begins() {
+    |               ^^^^^^^^^^^
+
+warning: function `call_ends` is never used
+   --> crates\victory-gpu\src\drawmeter.rs:462:15
+    |
+462 | pub(crate) fn call_ends() {
+    |               ^^^^^^^^^
+
+warning: function `allocated` is never used
+   --> crates\victory-gpu\src\drawmeter.rs:479:15
+    |
+479 | pub(crate) fn allocated(size: usize) {
+    |               ^^^^^^^^^
+
+warning: static `TITLE` is never used
+   --> crates\victory-gpu\src\drawmeter.rs:498:8
+    |
+498 | static TITLE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    |        ^^^^^
+
+warning: function `title_barriers` is never used
+   --> crates\victory-gpu\src\drawmeter.rs:539:15
+    |
+539 | pub(crate) fn title_barriers(count: u32, host: usize, buffers: bool) {
+    |               ^^^^^^^^^^^^^^
+
+warning: function `line` is never used
+   --> crates\victory-gpu\src\drawmeter.rs:551:15
+    |
+551 | pub(crate) fn line(frames: f64) {
+    |               ^^^^
+
+warning: static `WAITS` is never used
+   --> crates\victory-gpu\src\copystep.rs:239:8
+    |
+239 | static WAITS: Mutex<Option<HashMap<(usize, String), (u64, u64)>>> = Mutex::new(None);
+    |        ^^^^^
+
+warning: function `waited_for` is never used
+   --> crates\victory-gpu\src\copystep.rs:241:15
+    |
+241 | pub(crate) fn waited_for(why: usize, blame: Option<String>, at: std::time::Instant) {
+    |               ^^^^^^^^^^
+
+warning: constant `T_FAULTS` is never used
+   --> crates\victory-gpu\src\copystep.rs:281:18
+    |
+281 | pub(crate) const T_FAULTS: usize = 0;
+    |                  ^^^^^^^^
+
+warning: constant `T_GUARDS` is never used
+   --> crates\victory-gpu\src\copystep.rs:282:18
+    |
+282 | pub(crate) const T_GUARDS: usize = 1;
+    |                  ^^^^^^^^
+
+warning: constant `T_OTHER_LOCKS` is never used
+   --> crates\victory-gpu\src\copystep.rs:283:18
+    |
+283 | pub(crate) const T_OTHER_LOCKS: usize = 2;
+    |                  ^^^^^^^^^^^^^
+
+warning: constant `T_KINDS` is never used
+   --> crates\victory-gpu\src\copystep.rs:284:7
+    |
+284 | const T_KINDS: usize = 3;
+    |       ^^^^^^^
+
+warning: type alias `ThreadNs` is never used
+   --> crates\victory-gpu\src\copystep.rs:286:6
+    |
+286 | type ThreadNs = std::sync::Arc<[std::sync::atomic::AtomicU64; T_KINDS + 1]>;
+    |      ^^^^^^^^
+
+warning: static `THREADS` is never used
+   --> crates\victory-gpu\src\copystep.rs:287:8
+    |
+287 | static THREADS: Mutex<Vec<(u32, ThreadNs)>> = Mutex::new(Vec::new());
+    |        ^^^^^^^
+
+warning: function `thread_ns` is never used
+   --> crates\victory-gpu\src\copystep.rs:299:15
+    |
+299 | pub(crate) fn thread_ns(kind: usize, ns: u64) {
+    |               ^^^^^^^^^
+
+warning: constant `HELD_SLOTS` is never used
+   --> crates\victory-gpu\src\copystep.rs:343:7
+    |
+343 | const HELD_SLOTS: usize = 128;
+    |       ^^^^^^^^^^
+
+warning: static `HELD_AT` is never used
+   --> crates\victory-gpu\src\copystep.rs:344:8
+    |
+344 | static HELD_AT: [std::sync::atomic::AtomicPtr<std::panic::Location<'static>>; HELD_SLOTS] =
+    |        ^^^^^^^
+
+warning: static `HELD` is never used
+   --> crates\victory-gpu\src\copystep.rs:346:8
+    |
+346 | static HELD: [[std::sync::atomic::AtomicU64; 2]; HELD_SLOTS + 1] =
+    |        ^^^^
+
+warning: function `held_meter` is never used
+   --> crates\victory-gpu\src\copystep.rs:351:15
+    |
+351 | pub(crate) fn held_meter() -> bool {
+    |               ^^^^^^^^^^
+
+warning: function `guards_held` is never used
+   --> crates\victory-gpu\src\copystep.rs:356:15
+    |
+356 | pub(crate) fn guards_held(at: &'static std::panic::Location<'static>, ns: u64) {
+    |               ^^^^^^^^^^^
+
+warning: function `held_line` is never used
+   --> crates\victory-gpu\src\copystep.rs:373:4
+    |
+373 | fn held_line(frames: f64) {
+    |    ^^^^^^^^^
+
+warning: static `CALL_AT` is never used
+   --> crates\victory-gpu\src\copystep.rs:398:8
+    |
+398 | static CALL_AT: [std::sync::atomic::AtomicPtr<std::panic::Location<'static>>; HELD_SLOTS] =
+    |        ^^^^^^^
+
+warning: static `CALLS` is never used
+   --> crates\victory-gpu\src\copystep.rs:400:8
+    |
+400 | static CALLS: [[std::sync::atomic::AtomicU64; 2]; HELD_SLOTS + 1] =
+    |        ^^^^^
+
+warning: function `list_meter` is never used
+   --> crates\victory-gpu\src\copystep.rs:406:15
+    |
+406 | pub(crate) fn list_meter() -> bool {
+    |               ^^^^^^^^^^
+
+warning: static `CALLS_DUE` is never used
+   --> crates\victory-gpu\src\copystep.rs:424:8
+    |
+424 | static CALLS_DUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    |        ^^^^^^^^^
+
+warning: function `list_call` is never used
+   --> crates\victory-gpu\src\copystep.rs:426:15
+    |
+426 | pub(crate) fn list_call(at: &'static std::panic::Location<'static>, ns: u64) {
+    |               ^^^^^^^^^
+
+warning: constant `EI_PARTS` is never used
+   --> crates\victory-gpu\src\copystep.rs:491:7
+    |
+491 | const EI_PARTS: usize = 7;
+    |       ^^^^^^^^
+
+warning: static `EI` is never used
+   --> crates\victory-gpu\src\copystep.rs:492:8
+    |
+492 | static EI: [std::sync::atomic::AtomicU64; EI_PARTS + 1] = [const { std::sync::atomic::AtomicU64::new(0) }; EI_PARTS + 1];
+    |        ^^
+
+warning: struct `EiSplit` is never constructed
+   --> crates\victory-gpu\src\copystep.rs:494:19
+    |
+494 | pub(crate) struct EiSplit(Option<std::time::Instant>);
+    |                   ^^^^^^^
+
+warning: associated items `begin` and `part` are never used
+   --> crates\victory-gpu\src\copystep.rs:497:19
+    |
+496 | impl EiSplit {
+    | ------------ associated items in this implementation
+497 |     pub(crate) fn begin() -> Self {
+    |                   ^^^^^
+...
+504 |     pub(crate) fn part(&mut self, i: usize) {
+    |                   ^^^^
+
+warning: function `ei_line` is never used
+   --> crates\victory-gpu\src\copystep.rs:512:4
+    |
+512 | fn ei_line(frames: f64) {
+    |    ^^^^^^^
+
+warning: constant `FL_PARTS` is never used
+   --> crates\victory-gpu\src\copystep.rs:526:7
+    |
+526 | const FL_PARTS: usize = 7;
+    |       ^^^^^^^^
+
+warning: static `FL` is never used
+   --> crates\victory-gpu\src\copystep.rs:528:8
+    |
+528 | static FL: [std::sync::atomic::AtomicU64; FL_PARTS + 4] = [const { std::sync::atomic::AtomicU64::new(0) }; FL_PARTS + 4];
+    |        ^^
+
+warning: struct `FlushSplit` is never constructed
+   --> crates\victory-gpu\src\copystep.rs:530:19
+    |
+530 | pub(crate) struct FlushSplit(std::time::Instant);
+    |                   ^^^^^^^^^^
+
+warning: associated items `begin`, `left`, and `part` are never used
+   --> crates\victory-gpu\src\copystep.rs:533:19
+    |
+532 | impl FlushSplit {
+    | --------------- associated items in this implementation
+533 |     pub(crate) fn begin(refreshes: usize) -> Self {
+    |                   ^^^^^
+...
+539 |     pub(crate) fn left(&mut self, n: usize) {
+    |                   ^^^^
+...
+542 |     pub(crate) fn part(&mut self, i: usize) {
+    |                   ^^^^
+
+warning: constant `BIND_PARTS` is never used
+   --> crates\victory-gpu\src\copystep.rs:582:7
+    |
+582 | const BIND_PARTS: usize = 7;
+    |       ^^^^^^^^^^
+
+warning: static `BIND` is never used
+   --> crates\victory-gpu\src\copystep.rs:583:8
+    |
+583 | static BIND: [std::sync::atomic::AtomicU64; BIND_PARTS + 1] = [const { std::sync::atomic::AtomicU64::new(0) }; BIND_PARTS + 1];
+    |        ^^^^
+
+warning: struct `BindSplit` is never constructed
+   --> crates\victory-gpu\src\copystep.rs:585:19
+    |
+585 | pub(crate) struct BindSplit(Option<std::time::Instant>);
+    |                   ^^^^^^^^^
+
+warning: associated items `begin` and `part` are never used
+   --> crates\victory-gpu\src\copystep.rs:588:19
+    |
+587 | impl BindSplit {
+    | -------------- associated items in this implementation
+588 |     pub(crate) fn begin() -> Self {
+    |                   ^^^^^
+...
+595 |     pub(crate) fn part(&mut self, i: usize) {
+    |                   ^^^^
+
+warning: function `bind_line` is never used
+   --> crates\victory-gpu\src\copystep.rs:603:4
+    |
+603 | fn bind_line(frames: f64) {
+    |    ^^^^^^^^^
+
+warning: static `STALE_WALKED` is never used
+   --> crates\victory-gpu\src\copystep.rs:687:8
+    |
+687 | static STALE_WALKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+    |        ^^^^^^^^^^^^
+
+warning: function `stale_walked` is never used
+   --> crates\victory-gpu\src\copystep.rs:689:15
+    |
+689 | pub(crate) fn stale_walked(range_pages: usize, looked: usize, taken: usize) {
+    |               ^^^^^^^^^^^^
+
+warning: static `WALKED` is never used
+   --> crates\victory-gpu\src\copystep.rs:701:8
+    |
+701 | static WALKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+    |        ^^^^^^
+
+warning: function `walked` is never used
+   --> crates\victory-gpu\src\copystep.rs:703:15
+    |
+703 | pub(crate) fn walked(pages: usize, taken: usize, entries: usize) {
+    |               ^^^^^^
+
+warning: function `raise_helper` is never used
+   --> crates\victory-gpu\src\cores.rs:547:15
+    |
+547 | pub(crate) fn raise_helper() {
+    |               ^^^^^^^^^^^^
+
+warning: function `evictable_slots` is never used
+    --> crates\victory-gpu\src\descriptor.rs:2038:15
+     |
+2038 | pub(crate) fn evictable_slots(
+     |               ^^^^^^^^^^^^^^^
+
+warning: function `evict_slots` is never used
+    --> crates\victory-gpu\src\descriptor.rs:2102:15
+     |
+2102 | pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> (u64, bool) {
+     |               ^^^^^^^^^^^
+
+warning: method `try_lock` is never used
+   --> crates\victory-gpu\src\descriptor\host.rs:129:8
+    |
+114 | impl Made {
+    | --------- method in this implementation
+...
+129 |     fn try_lock(&self, index: u32) -> Option<std::sync::MutexGuard<'_, ()>> {
+    |        ^^^^^^^^
+
+warning: function `seen_since` is never used
+    --> crates\victory-gpu\src\descriptor\host.rs:1186:15
+     |
+1186 | pub(crate) fn seen_since(stamp: u32, cutoff: u64, frame: u64) -> bool {
+     |               ^^^^^^^^^^
+
+warning: methods `slots_showing`, `texture_slot_evicted`, `mirror_for_pass`, and `copied_view_address` are never used
+    --> crates\victory-gpu\src\descriptor\host.rs:4586:19
+     |
+3529 | impl HostHeap {
+     | ------------- methods in this implementation
+...
+4586 |     pub(crate) fn slots_showing(
+     |                   ^^^^^^^^^^^^^
+...
+4638 |     pub(crate) fn texture_slot_evicted(&self, index: u32) -> Option<bool> {
+     |                   ^^^^^^^^^^^^^^^^^^^^
+...
+4956 |     pub(crate) fn mirror_for_pass(&self, index: u32, handle: u64) -> Option<View> {
+     |                   ^^^^^^^^^^^^^^^
+...
+5143 |     pub(super) fn copied_view_address(&self, index: u32, handle: u64) {
+     |                   ^^^^^^^^^^^^^^^^^^^
+
+warning: field `frame` is never read
+     --> crates\victory-gpu\src\descriptor\host.rs:11334:5
+      |
+11331 | struct SharedView {
+      |        ---------- field in this struct
+...
+11334 |     frame: u64,
+      |     ^^^^^
+
+warning: fields `frame` and `thread` are never read
+     --> crates\victory-gpu\src\descriptor\host.rs:11423:5
+      |
+11422 | struct ContentView {
+      |        ----------- fields in this struct
+11423 |     frame: u64,
+      |     ^^^^^
+11424 |     thread: u32,
+      |     ^^^^^^
+
+warning: static `TEX_PASS` is never used
+    --> crates\victory-gpu\src\draw.rs:1994:19
+     |
+1994 | pub(crate) static TEX_PASS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+     |                   ^^^^^^^^
+
+warning: constant `TEX_PASS_NAMES` is never used
+    --> crates\victory-gpu\src\draw.rs:1995:7
+     |
+1995 | const TEX_PASS_NAMES: [&str; 8] = [
+     |       ^^^^^^^^^^^^^^
+
+warning: static `TEX_PRE` is never used
+    --> crates\victory-gpu\src\draw.rs:2119:19
+     |
+2119 | pub(crate) static TEX_PRE: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+     |                   ^^^^^^^
+
+warning: constant `TEX_PRE_NAMES` is never used
+    --> crates\victory-gpu\src\draw.rs:2120:7
+     |
+2120 | const TEX_PRE_NAMES: [&str; 12] = [
+     |       ^^^^^^^^^^^^^
+
+warning: static `TEX_S5` is never used
+    --> crates\victory-gpu\src\draw.rs:2155:19
+     |
+2155 | pub(crate) static TEX_S5: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+     |                   ^^^^^^
+
+warning: constant `TEX_LAP_NAMES` is never used
+    --> crates\victory-gpu\src\draw.rs:2172:7
+     |
+2172 | const TEX_LAP_NAMES: [&str; 9] = [
+     |       ^^^^^^^^^^^^^
+
+warning: function `progress` is never used
+   --> crates\victory-gpu\src\hangwatch.rs:183:4
+    |
+183 | fn progress() -> (u64, u64) {
+    |    ^^^^^^^^
+
+warning: static `SAFETY_TURN` is never used
+   --> crates\victory-gpu\src\knownwrites.rs:930:8
+    |
+930 | static SAFETY_TURN: AtomicU64 = AtomicU64::new(0);
+    |        ^^^^^^^^^^^
+
+warning: function `safety_due` is never used
+   --> crates\victory-gpu\src\knownwrites.rs:934:15
+    |
+934 | pub(crate) fn safety_due(bytes: u64) -> bool {
+    |               ^^^^^^^^^^
+
+warning: function `stale` is never used
+   --> crates\victory-gpu\src\knownwrites.rs:949:15
+    |
+949 | pub(crate) fn stale(copy: u64, kind: &'static str, start: u64, len: u64, page: usize, bytes: u64) {
+    |               ^^^^^
+
+warning: function `take_spare_wb` is never used
+    --> crates\victory-gpu\src\host.rs:3563:4
+     |
+3563 | fn take_spare_wb<T>(spare: &mut Spare<T>, size: u64, wb: bool, is_wb: impl Fn(&T) -> bool) -> Option<T> {
+     |    ^^^^^^^^^^^^^
+
+warning: function `drop_spare_chunks` is never used
+    --> crates\victory-gpu\src\host.rs:3793:15
+     |
+3793 | pub(crate) fn drop_spare_chunks() {
+     |               ^^^^^^^^^^^^^^^^^
+
+warning: function `cbv_once` is never used
+    --> crates\victory-gpu\src\host.rs:7974:4
+     |
+7974 | fn cbv_once() -> bool {
+     |    ^^^^^^^^
+
+warning: methods `defer_fill`, `constants_held`, and `defer_constants` are never used
+     --> crates\victory-gpu\src\host.rs:12678:19
+      |
+11450 | impl HostList {
+      | ------------- methods in this implementation
+...
+12678 |     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
+      |                   ^^^^^^^^^^
+...
+12739 |     pub(crate) fn constants_held(&self, src: *const u8, len: u64, slot: (usize, u32)) -> Option<(ID3D12Resource, u64)> {
+      |                   ^^^^^^^^^^^^^^
+...
+12777 |     fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
+      |        ^^^^^^^^^^^^^^^
+
+warning: static `FRONT` is never used
+     --> crates\victory-gpu\src\host.rs:13826:8
+      |
+13826 | static FRONT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+      |        ^^^^^
+
+warning: function `timestamp_frequency` is never used
+     --> crates\victory-gpu\src\host.rs:18751:15
+      |
+18751 | pub(crate) fn timestamp_frequency() -> u64 {
+      |               ^^^^^^^^^^^^^^^^^^^
+
+warning: method `fetch_buffer` is never used
+     --> crates\victory-gpu\src\host.rs:18926:8
+      |
+18780 | impl Host {
+      | --------- method in this implementation
+...
+18926 |     fn fetch_buffer(&self, total: u64) -> Option<(ID3D12Resource, usize, u64)> {
+      |        ^^^^^^^^^^^^
+
+warning: variant `Card` is never constructed
+  --> crates\victory-gpu\src\host\recycle.rs:47:5
+   |
+41 | pub(crate) enum Kind {
+   |                 ---- variant in this enum
+...
+47 |     Card = 2,
+   |     ^^^^
+   |
+   = note: `Kind` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: function `amd` is never used
+   --> crates\victory-gpu\src\indirect.rs:330:15
+    |
+330 | pub(crate) fn amd(device: &ID3D12Device) -> bool {
+    |               ^^^
+
+warning: constant `MAX_LOOSE_PART` is never used
+    --> crates\victory-gpu\src\pipeline.rs:1138:7
+     |
+1138 | const MAX_LOOSE_PART: usize = 16 << 20;
+     |       ^^^^^^^^^^^^^^
+
+warning: function `fspx_container` is never used
+    --> crates\victory-gpu\src\pipeline.rs:1143:4
+     |
+1143 | fn fspx_container(entries: &[(u32, &[u8])]) -> Vec<u8> {
+     |    ^^^^^^^^^^^^^^
+
+warning: function `loose_compute` is never used
+    --> crates\victory-gpu\src\pipeline.rs:1182:11
+     |
+1182 | unsafe fn loose_compute(desc: &[u64; 11]) -> Option<Vec<u8>> {
+     |           ^^^^^^^^^^^^^
+
+warning: function `create_loose_compute` is never used
+    --> crates\victory-gpu\src\pipeline.rs:1195:31
+     |
+1195 | pub(crate) extern "system" fn create_loose_compute(
+     |                               ^^^^^^^^^^^^^^^^^^^^
+
+warning: fields `family`, `queued_at`, `drops`, and `followed` are never read
+  --> crates\victory-gpu\src\pipeline\make.rs:66:16
+   |
+36 | pub(crate) struct Pending {
+   |                   ------- fields in this struct
+...
+66 |     pub(crate) family: Option<usize>,
+   |                ^^^^^^
+...
+70 |     queued_at: OnceLock<Instant>,
+   |     ^^^^^^^^^
+71 |     drops: AtomicU64,
+   |     ^^^^^
+72 |     followed: AtomicBool,
+   |     ^^^^^^^^
+
+warning: method `pop` is never used
+    --> crates\victory-gpu\src\pipeline\make.rs:1516:8
+     |
+1454 | impl Queue {
+     | ---------- method in this implementation
+...
+1516 |     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+     |        ^^^
+
+warning: constant `WHY_NAMES` is never used
+   --> crates\victory-gpu\src\pool\pages.rs:105:7
+    |
+105 | const WHY_NAMES: [&str; WHY] = [
+    |       ^^^^^^^^^
+
+warning: function `host_texture_idle_ms` is never used
+   --> crates\victory-gpu\src\residency.rs:348:15
+    |
+348 | pub(crate) fn host_texture_idle_ms() -> Option<u64> {
+    |               ^^^^^^^^^^^^^^^^^^^^
+
+warning: function `host_room_low` is never used
+   --> crates\victory-gpu\src\residency.rs:356:15
+    |
+356 | pub(crate) fn host_room_low() -> bool {
+    |               ^^^^^^^^^^^^^
+
+warning: function `total_physical` is never used
+   --> crates\victory-gpu\src\residency.rs:360:4
+    |
+360 | fn total_physical() -> u64 {
+    |    ^^^^^^^^^^^^^^
+
+warning: function `host_texture_idle_for` is never used
+   --> crates\victory-gpu\src\residency.rs:365:4
+    |
+365 | fn host_texture_idle_for(head: u64, total: u64) -> Option<u64> {
+    |    ^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `sizes` is never used
+  --> crates\victory-gpu\src\fetchmem.rs:36:15
+   |
+36 | pub(crate) fn sizes(total: u64, tight: bool) -> Vec<u64> {
+   |               ^^^^^
+
+warning: function `buffer` is never used
+  --> crates\victory-gpu\src\fetchmem.rs:54:15
+   |
+54 | pub(crate) fn buffer<T>(
+   |               ^^^^^^
+
+warning: function `e5_draw` is never used
+   --> crates\victory-gpu\src\resource.rs:347:15
+    |
+347 | pub(crate) fn e5_draw(pipeline: &std::sync::Arc<str>, index: usize) {
+    |               ^^^^^^^
+
+warning: function `flush_idle_ms` is never used
+    --> crates\victory-gpu\src\resource.rs:3145:4
+     |
+3145 | fn flush_idle_ms(kind: u8) -> (u64, u64) {
+     |    ^^^^^^^^^^^^^
+
+warning: function `empty_working_set` is never used
+    --> crates\victory-gpu\src\resource.rs:3156:4
+     |
+3156 | fn empty_working_set() -> bool {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: function `soft_budget` is never used
+    --> crates\victory-gpu\src\resource.rs:3171:15
+     |
+3171 | pub(crate) fn soft_budget() -> Option<u64> {
+     |               ^^^^^^^^^^^
+
+warning: constant `SOFT_IDLE_MS` is never used
+    --> crates\victory-gpu\src\resource.rs:3180:7
+     |
+3180 | const SOFT_IDLE_MS: u64 = 5_000;
+     |       ^^^^^^^^^^^^
+
+warning: static `SOFT_SWEEPS` is never used
+    --> crates\victory-gpu\src\resource.rs:3183:19
+     |
+3183 | pub(crate) static SOFT_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+     |                   ^^^^^^^^^^^
+
+warning: function `soft_keep` is never used
+    --> crates\victory-gpu\src\resource.rs:3189:4
+     |
+3189 | fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
+     |    ^^^^^^^^^
+
+warning: function `idle_sweep_policy` is never used
+    --> crates\victory-gpu\src\resource.rs:4124:4
+     |
+4124 | fn idle_sweep_policy(host_idle: Option<u64>, card_rule: (u64, u64)) -> (u64, u64, bool) {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: constant `PROTECT_MS` is never used
+    --> crates\victory-gpu\src\resource.rs:4161:7
+     |
+4161 | const PROTECT_MS: u64 = 60_000;
+     |       ^^^^^^^^^^
+
+warning: function `excess` is never used
+    --> crates\victory-gpu\src\resource.rs:4229:4
+     |
+4229 | fn excess(budget: u64, used: u64, percent: u64) -> u64 {
+     |    ^^^^^^
+
+warning: function `slot_plan` is never used
+    --> crates\victory-gpu\src\resource.rs:4240:4
+     |
+4240 | fn slot_plan(evicting: bool, budget: u64, used: u64, high: u64, low: u64, cap: u64) -> (bool, u64) {
+     |    ^^^^^^^^^
+
+warning: function `frame_at` is never used
+    --> crates\victory-gpu\src\resource.rs:4253:4
+     |
+4253 | fn frame_at(ring: &std::collections::VecDeque<(u64, u64)>, at_ms: u64) -> Option<u64> {
+     |    ^^^^^^^^
+
+warning: function `oldest_covering` is never used
+    --> crates\victory-gpu\src\resource.rs:4260:4
+     |
+4260 | fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> {
+     |    ^^^^^^^^^^^^^^^
+
+warning: function `slot_evict` is never used
+    --> crates\victory-gpu\src\resource.rs:4302:4
+     |
+4302 | fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> (u64, u64) {
+     |    ^^^^^^^^^^
+
+warning: static `HOST_PRESSURE` is never used
+    --> crates\victory-gpu\src\resource.rs:4468:8
+     |
+4468 | static HOST_PRESSURE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+     |        ^^^^^^^^^^^^^
+
+warning: static `STREAMED_OUT` is never used
+    --> crates\victory-gpu\src\resource.rs:4482:19
+     |
+4482 | pub(crate) static STREAMED_OUT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+     |                   ^^^^^^^^^^^^
+
+warning: constant `STREAMED_OUT_IDLE_MS` is never used
+    --> crates\victory-gpu\src\resource.rs:4492:7
+     |
+4492 | const STREAMED_OUT_IDLE_MS: u64 = 6_000;
+     |       ^^^^^^^^^^^^^^^^^^^^
+
+warning: function `sweep_unmapped_on` is never used
+    --> crates\victory-gpu\src\resource.rs:4498:4
+     |
+4498 | fn sweep_unmapped_on() -> bool {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: function `streamed_out_candidate` is never used
+    --> crates\victory-gpu\src\resource.rs:4509:4
+     |
+4509 | fn streamed_out_candidate(placed: bool, fills: bool, used: u64, idle: bool, host_wrote: bool) -> bool {
+     |    ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: static `SWEEP_LIMITED` is never used
+    --> crates\victory-gpu\src\resource.rs:4517:19
+     |
+4517 | pub(crate) static SWEEP_LIMITED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+     |                   ^^^^^^^^^^^^^
+
+warning: function `K32EmptyWorkingSet` is never used
+    --> crates\victory-gpu\src\resource.rs:3159:12
+     |
+3159 |         fn K32EmptyWorkingSet(process: windows_sys::Win32::Foundation::HANDLE) -> i32;
+     |            ^^^^^^^^^^^^^^^^^^
+
+warning: function `evicted` is never used
+   --> crates\victory-gpu\src\sampled.rs:157:15
+    |
+157 | pub(crate) fn evicted(heap: usize, index: u32) {
+    |               ^^^^^^^
+
+warning: function `sampled_since` is never used
+   --> crates\victory-gpu\src\sampled.rs:320:15
+    |
+320 | pub(crate) fn sampled_since(index: u32, cutoff: u64) -> Option<bool> {
+    |               ^^^^^^^^^^^^^
+
+warning: function `lock_memory` is never used
+   --> crates\victory-gpu\src\memory.rs:593:4
+    |
+593 | fn lock_memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
+    |    ^^^^^^^^^^^
+
+warning: function `wide_chunk` is never used
+    --> crates\victory-gpu\src\shadow.rs:3013:15
+     |
+3013 | pub(crate) fn wide_chunk() -> usize {
+     |               ^^^^^^^^^^
+
+warning: method `nothing_new_with` is never used
+    --> crates\victory-gpu\src\shadow.rs:7414:19
+     |
+6011 | impl Shadow {
+     | ----------- method in this implementation
+...
+7414 |     pub(crate) fn nothing_new_with(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> bool {
+     |                   ^^^^^^^^^^^^^^^^
+
+warning: function `line` is never used
+    --> crates\victory-gpu\src\sparse.rs:1331:15
+     |
+1331 | pub(crate) fn line() {
+     |               ^^^^
+
+warning: function `wholly_unmapped` is never used
+    --> crates\victory-gpu\src\texture.rs:3137:15
+     |
+3137 | pub(crate) fn wholly_unmapped(at: usize, len: usize, _reading: &crate::watch::Reading) -> bool {
+     |               ^^^^^^^^^^^^^^^
+
+warning: function `nothing_new` is never used
+    --> crates\victory-gpu\src\watch.rs:1998:15
+     |
+1998 | pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+     |               ^^^^^^^^^^^
+
+warning: function `nothing_new_with` is never used
+    --> crates\victory-gpu\src\watch.rs:2025:15
+     |
+2025 | pub(crate) fn nothing_new_with(
+     |               ^^^^^^^^^^^^^^^^
+
+warning: function `use_lazy_soft_views` is never used
+    --> crates\victory-gpu\src\watch.rs:6323:8
+     |
+6323 | pub fn use_lazy_soft_views(hooks: LazySoftViews) {
+     |        ^^^^^^^^^^^^^^^^^^^
+
+warning: function `line` is never used
+    --> crates\victory-gpu\src\watch.rs:5745:19
+     |
+5745 |     pub(crate) fn line() {
+     |                   ^^^^
+
+warning: `victory-gpu` (lib) generated 140 warnings (run `cargo fix --lib -p victory-gpu` to apply 10 suggestions)
+   Compiling victory v0.1.0 (C:\Users\Om Senjalia\Desktop\games\builds\victory-scarlett-3070-fg\apps\victory)
+    Finished `release` profile [optimized + debuginfo] target(s) in 15.71s
+BUILD_EXIT_0
