@@ -308,7 +308,10 @@ fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> String {
         FramegenReading::Dlss(Some(per)) => {
             format!("FRAME GEN ON {per}X  SHOWN {:.1} FPS", fps * f64::from(per))
         }
-        FramegenReading::Fsr => "FSR 3 FRAME GEN ON  TARGET 2X".to_owned(),
+        FramegenReading::Fsr => match crate::streamline::fsr::shown_fps() {
+            Some(shown) => format!("FSR 3 FRAME GEN ON  {shown:.1} FPS  (2X, {fps:.1} RENDERED)"),
+            None => "FSR 3 FRAME GEN ON  2X  WAITING FOR PRESENT".to_owned(),
+        },
     }
 }
 

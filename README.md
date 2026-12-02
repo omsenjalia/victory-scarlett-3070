@@ -39,13 +39,17 @@ cargo build --locked --profile diag -p victory --features diagnostics
 
 1. Vendor SDKs, once (they are never committed): `Get-NVIDIA-DLSS.cmd` and `Get-AMD-FSR.cmd`.
 2. Put your game folder's path on the first line of `game_dir.txt` (or set `VICTORY_GAME_DIR`).
-3. Double-click **`PLAY_FRAMEGEN.cmd`** and pick a mode, or pass one: `PLAY_FRAMEGEN.cmd 1`.
-   `PLAY_FRAMEGEN.cmd check` prints the paths and whether the FSR/DLSS DLLs were found.
+3. Double-click **`start.cmd`** and pick a mode, or pass one: `start.cmd 1`.
+   `start.cmd check` prints the paths, the settings and what would run, without starting anything.
 
-The modes are Series S plus DLSS Quality / Performance / Balanced, with or without FSR 3 frame generation at 2x.
-`scripts\play-3070-fg.ps1` is the launcher underneath; it takes `-Console series-x`, `-Dlss off|dlaa|quality|
-balanced|performance`, `-NoFrameGen`, `-FgType fsr|dlss`, `-Hooks`, `-RayTracing`, `-Prewarm`, `-AutoA <seconds>`
-and the memory knobs at the top of the file.
+The modes are Series S plus DLSS Quality / Performance / Balanced, with or without FSR 3 frame generation at 2x,
+and a plain one with neither. `scripts\play.ps1` is the only launcher (the nine earlier ones and their `.cmd`
+wrappers are merged into it). It takes `-Preset fg|plain|scarlett|safe`, `-Console series-x`, `-Dlss off|dlaa|
+quality|balanced|performance`, `-FrameGen`/`-NoFrameGen`, `-FrameGenX 2..6`, `-FgType fsr|dlss`, `-Hooks`,
+`-RayTracing`, `-ProbeRays`, `-FacesFix`, `-Fps`, `-AutoA <seconds>`, `-Prewarm auto|yes|no`, `-OnlyPrewarm`,
+`-ClearShaders`, `-Check` and `-Set NAME=VALUE` (also reachable from `start.cmd`, after the mode). Preparing the
+shaders and pipelines ahead is one resumable step (`victory preload`), remembered in the cache so it only runs
+again after a new `victory.exe` or a setting that changes the translation.
 
 The first start translates every shader before the game appears (`COMPILING SHADERS (n left)` in the window
 title, `WARMED UP` when done) and caches it in `%LOCALAPPDATA%\victory-scarlett\cache` (or `VICTORY_CACHE_DIR`).
@@ -77,14 +81,14 @@ stick stays behind `VICTORY_MOUSE_CAPTURE=1`.
 - **8 GB tuning:** texture mip drop (`-MipDrop`, `VICTORY_TEXTURE_MIP_DROP`), a descriptor-heap cap for the
   NVIDIA driver, prelude reuse, render-target VRAM reserve, texture-room limit, page pool.
 - **Frame generation:** DLSS Super Resolution and AMD FSR 3 frame generation (2x) through Streamline and
-  FidelityFX, both from `PLAY_FRAMEGEN.cmd`.
+  FidelityFX, both from `start.cmd`.
 - **Scarlett copy- and submit-path work** on top of Op-lite's engine: levels on demand off, refresh-once off,
   async submit, second queue, pipeline book.
 - `VICTORY_NO_WATCHDOG=1` in this fork's launcher: the title's own 30 s watchdog does not end a long frame.
 - Text-only repository, checked by `cargo xtask policy` and enforced at run time by `victory_core::ensure_outside_repo`.
 
 Every setting is an environment variable read at start (482 `VICTORY_*` names exist). The ones the launcher sets
-are listed at the top of `scripts\play-3070-fg.ps1`; `VICTORY_LOG=debug` (diagnostics build) and the in-game F1
+are listed at the top of `scripts\play.ps1`; `VICTORY_LOG=debug` (diagnostics build) and the in-game F1
 menu cover the rest. `VICTORY_LOG`, `VICTORY_CONFIG`, `VICTORY_CACHE_DIR` and the SDK paths are the ones worth
 setting by hand.
 

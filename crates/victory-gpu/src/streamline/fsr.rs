@@ -20,7 +20,7 @@
 
 use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
@@ -321,6 +321,9 @@ static PRESENTS_OFF: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 /// Presents with frame generation on given the colour without the interface.
 static HUDLESS_GIVEN: AtomicU64 = AtomicU64::new(0);
+/// Presents a second the interpolation swap chain reported, in tenths (its
+/// generated frames included); 0 until the first sample.
+static SHOWN_TENTHS: AtomicU32 = AtomicU32::new(0);
 
 /// What is kept from present to present: the contexts (boxed, for their
 /// addresses are handed out: the frame generation one to the swap chain's
@@ -344,6 +347,11 @@ struct Live {
     generated_start: u64,
     prepare_start: u64,
     reported_presents: bool,
+    /// The swap chain's present count at the last rate sample, when it was
+    /// taken, and when the rate was last logged.
+    shown_count: u32,
+    shown_at: Option<std::time::Instant>,
+    shown_logged_at: Option<std::time::Instant>,
     /// The generation rectangle (`VICTORY_FG_RECT`; the whole back buffer by default).
     bars: super::fg_rect::Bars,
 }
@@ -509,6 +517,45 @@ pub(crate) fn shown_per_frame() -> Option<u32> {
     (SWAP_CHAIN.load(Relaxed) && ON.load(Relaxed)).then_some(2)
 }
 
+/// Presents a second the interpolation swap chain reported (the frames it
+/// generated between ours included), as measured by [`presented`]; `None`
+/// until the first sample.
+pub(crate) fn shown_fps() -> Option<f32> {
+    match SHOWN_TENTHS.load(Relaxed) {
+        0 => None,
+        tenths => Some(tenths as f32 / 10.0),
+    }
+}
+
+/// Samples the presents the swap chain reported: the difference over half a
+/// second or more, kept for the frame-rate panel and logged every five.
+fn sample_shown(live: &mut Live, presents: u32, frame: u64) {
+    use std::time::Instant;
+    let now = Instant::now();
+    let Some(at) = live.shown_at else {
+        live.shown_count = presents;
+        live.shown_at = Some(now);
+        live.shown_logged_at = Some(now);
+        return;
+    };
+    let secs = now.duration_since(at).as_secs_f32();
+    if secs < 0.5 {
+        return;
+    }
+    let shown = presents.saturating_sub(live.shown_count);
+    live.shown_count = presents;
+    live.shown_at = Some(now);
+    if shown == 0 {
+        return;
+    }
+    let fps = shown as f32 / secs;
+    SHOWN_TENTHS.store((fps * 10.0).round() as u32, Relaxed);
+    if live.shown_logged_at.is_none_or(|at| now.duration_since(at).as_secs() >= 5) {
+        live.shown_logged_at = Some(now);
+        tracing::info!(shown_fps = format_args!("{fps:.1}"), presents, frame, "FSR 3 frame generation: presents a second");
+    }
+}
+
 /// Our swap chain, made by FidelityFX for `hwnd` on `queue` (the frame
 /// interpolation swap chain); `None` to make it as before (FSR 3 frame
 /// generation not asked or not loaded, DLSS Frame Generation has it, or it
@@ -626,6 +673,7 @@ fn make_swap_chain(
         swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None,
         frame_id: 0, refused: None, ml, missing_camera: Default::default(), reset_history: true,
         first_present_count: None, generated_start: 0, prepare_start: 0, reported_presents: false,
+        shown_count: 0, shown_at: None, shown_logged_at: None,
         bars: super::fg_rect::Bars::new(),
     });
     ML_ACTIVE.store(ml.is_some(), Release);
@@ -977,10 +1025,16 @@ pub(crate) fn before_present(
 
 /// Once the ML generation callback has run, log the proxy's completed present count too.
 pub(crate) fn presented(swap_chain: &IDXGISwapChain3, frame: u64) {
-    if !ml_active() { return; }
     let Some(ffx) = FFX.get() else { return };
     let mut guard = live();
     let Some(live) = guard.as_mut() else { return };
+    // What the interpolation swap chain shows a second, its generated frames
+    // included: the panel's "SHOWN" frame rate.
+    // SAFETY: the live interpolation swap chain; presents are serialized.
+    if let Ok(presents) = unsafe { swap_chain.GetLastPresentCount() } {
+        sample_shown(live, presents, frame);
+    }
+    if !ml_active() { return; }
     let Some(baseline) = live.first_present_count else { return };
     let generated = GENERATED_DISPATCHES.load(Relaxed).saturating_sub(live.generated_start);
     if live.reported_presents || generated < 3 {
