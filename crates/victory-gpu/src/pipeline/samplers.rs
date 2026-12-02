@@ -84,9 +84,18 @@ static PRIMED: OnceLock<std::collections::HashMap<Words, u32>> = OnceLock::new()
 /// [`prime`] gives them again.
 static PLACES: RwLock<Option<std::collections::HashMap<Words, u32>>> = RwLock::new(None);
 
+/// Whether the list orders the samplers: on, off with `VICTORY_SAMPLER_ORDER=0`
+/// (the module's switch); `VICTORY_SAMPLERS_KEEP=1` needs the order and turns
+/// it on too. It was read as "only when `=1`", so the order was off in every
+/// start whose launcher does not set it (`play-3070`, `play-3070-fg`,
+/// `play-scarlett`, `play-lowspec`): the samplers took other places in the
+/// driver's table each process, its cache on disk found the title's ~1,100
+/// pipelines with static samplers in none of them, and they were compiled
+/// again at every start (`pipeline/library.rs`'s `shortcut:` note: 2.2 s each
+/// on an RTX 3060), their draws dropped in the meantime.
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| keep() || std::env::var_os("VICTORY_SAMPLER_ORDER").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| keep() || std::env::var_os("VICTORY_SAMPLER_ORDER").is_none_or(|v| v != "0"))
 }
 
 /// (OP-lite) `VICTORY_SAMPLERS_KEEP=1`: the order on, and pipelines whose
