@@ -144,8 +144,10 @@ const POLL: Duration = Duration::from_millis(8);
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C. The letters are
 /// where a US keyboard has them ([`pad_key`]): the same keys under the
 /// fingers on every layout (Z/Q/S/D on AZERTY).
-/// Extra shooter bindings append Space (A), R (B), LShift/RShift (L3), LCtrl/RCtrl (R3).
-const FALLBACK_BUTTONS: [(u8, u32); 20] = [
+/// Below the table, the second key a control answers to: Space (A), R (B),
+/// M (View), the right arrow (D-pad Right), Left Alt (D-pad Down), and
+/// both Shift and Ctrl keys (L3, R3).
+const FALLBACK_BUTTONS: [(u8, u32); 23] = [
     (fallback_key(PadControl::Menu), MENU),
     (fallback_key(PadControl::View), VIEW),
     (fallback_key(PadControl::A), A),
@@ -160,11 +162,14 @@ const FALLBACK_BUTTONS: [(u8, u32); 20] = [
     (fallback_key(PadControl::RightShoulder), RIGHT_SHOULDER),
     (fallback_key(PadControl::LeftStick), LEFT_STICK),
     (fallback_key(PadControl::RightStick), RIGHT_STICK),
-    (0x20, A),           // Space
-    (b'R', B),           // Reload / Back
-    (0xA0, LEFT_STICK),  // LShift
+    (0x20, A),           // Space: Jump / Menu Accept
+    (b'R', B),           // R: Reload / Melee
+    (b'M', VIEW),        // M: Interaction Menu (hold)
+    (0x27, RIGHT),       // Right arrow: D-pad Right
+    (0xA4, DOWN),        // Left Alt: Character Switch Wheel
+    (0xA0, LEFT_STICK),  // LShift: Sprint (L3)
     (0xA1, LEFT_STICK),  // RShift
-    (0xA2, RIGHT_STICK), // LCtrl
+    (0xA2, RIGHT_STICK), // LCtrl: Crouch / Look Behind (R3)
     (0xA3, RIGHT_STICK), // RCtrl
 ];
 
@@ -4430,10 +4435,10 @@ mod tests {
         let pad = fallback(&[at(0x11, b'Z'), at(0x1E, b'Q')]);
         assert_eq!((pad.left_x, pad.left_y, pad.left_trigger), (-1.0, 1.0, 0.0));
         // Its key marked W is in the bottom row, where the left trigger is; the one marked A is
-        // the left shoulder's.
+        // the right shoulder's.
         let pad = fallback(&[at(0x2C, b'W'), at(0x10, b'A')]);
         assert_eq!((pad.left_x, pad.left_y, pad.left_trigger), (0.0, 0.0, 1.0));
-        assert_eq!(pad.buttons, LEFT_SHOULDER);
+        assert_eq!(pad.buttons, RIGHT_SHOULDER);
         // A letter in none of the pad's places presses nothing (Dvorak's S, right of L).
         assert_eq!(fallback(&[at(0x27, b'S')]), PadState::default());
         // Keys that are no letters are the same on every layout.
@@ -5030,21 +5035,21 @@ mod tests {
     #[test]
     fn driver_vs_passenger_seat_remaps_throttle_pitch_and_mouse_buttons() {
         let keys = vec![key(b'W'), key(b'F'), key(0x20), key(0xA0), key(0xA2)];
-        // On foot / passenger: W drives left_y, LShift/LCtrl press L3/R3.
+        // On foot / passenger: W drives left_y, LShift/LCtrl press L3/R3, and F is Y.
         let on_foot = fallback_for_seat(&keys, VehicleSeat::None);
         assert_eq!(on_foot.left_y, 1.0);
         assert_eq!(on_foot.right_trigger, 0.0);
-        assert_eq!(on_foot.buttons, A | LEFT_STICK | RIGHT_STICK);
+        assert_eq!(on_foot.buttons, A | Y | LEFT_STICK | RIGHT_STICK);
 
         let passenger = fallback_for_seat(&keys, VehicleSeat::Passenger);
         assert_eq!(passenger, on_foot);
 
-        // Driver: W/S -> RT/LT, disconnected from left_y; LShift/LCtrl -> left_y (+1/-1) with L3/R3 suppressed; F -> L3 horn kept.
+        // Driver: W/S -> RT/LT, disconnected from left_y; LShift/LCtrl -> left_y (+1/-1) with L3/R3 suppressed; F (Y, enter/exit vehicle) kept.
         let driver = fallback_for_seat(&[key(b'W'), key(b'F'), key(0x20)], VehicleSeat::Driver);
         assert_eq!(driver.right_trigger, 1.0);
         assert_eq!(driver.left_trigger, 0.0);
         assert_eq!(driver.left_y, 0.0);
-        assert_eq!(driver.buttons, A | LEFT_STICK);
+        assert_eq!(driver.buttons, A | Y);
 
         let driver_brake = fallback_for_seat(&[key(b'S'), key(0xA2)], VehicleSeat::Driver);
         assert_eq!(driver_brake.left_trigger, 1.0);
@@ -5079,7 +5084,7 @@ mod tests {
             (RIGHT_STICK, 1.0, 1.0)
         );
 
-        // AircraftPilot keeps stock VIctory flight mapping: W/S -> left_y pitch, Z/C -> LT/RT, Shift/Ctrl -> L3/R3.
+        // AircraftPilot keeps the stock flight mapping: W/S -> left_y pitch, Z/C -> LT/RT, Shift/Ctrl -> L3/R3.
         let pilot = fallback_for_seat(&keys, VehicleSeat::AircraftPilot);
         assert_eq!(pilot, on_foot);
         let pilot_pitch_down = fallback_for_seat(

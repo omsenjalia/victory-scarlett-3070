@@ -20,6 +20,14 @@ pub const VK_UP: u8 = 0x26;
 pub const VK_RIGHT: u8 = 0x27;
 /// The Windows virtual key of the down arrow.
 pub const VK_DOWN: u8 = 0x28;
+/// The Windows virtual key of the left Shift key.
+pub const VK_LSHIFT: u8 = 0xA0;
+/// The Windows virtual key of the right Shift key.
+pub const VK_RSHIFT: u8 = 0xA1;
+/// The Windows virtual key of the left Ctrl key.
+pub const VK_LCONTROL: u8 = 0xA2;
+/// The Windows virtual key of the right Ctrl key.
+pub const VK_RCONTROL: u8 = 0xA3;
 
 /// Declares the gamepad's controls and the list of all of them from one
 /// list, so that the list cannot miss a control.
@@ -66,24 +74,25 @@ pad_controls!(
 );
 
 /// The virtual key that drives `control` on the keyboard's stand-in gamepad;
-/// README lists them.
+/// README lists them. `gameinput` adds a second key for the few controls that
+/// answer to one (Space for A, R for B, M for View, ...).
 #[must_use]
 pub const fn fallback_key(control: PadControl) -> u8 {
     match control {
         PadControl::Menu => VK_ESCAPE,
-        PadControl::View => VK_TAB,
+        PadControl::View => b'V',
         PadControl::A => VK_RETURN,
         PadControl::B => VK_BACK,
         PadControl::X => b'X',
-        PadControl::Y => b'Y',
+        PadControl::Y => b'F',
         PadControl::Up => VK_UP,
         PadControl::Down => VK_DOWN,
         PadControl::Left => VK_LEFT,
-        PadControl::Right => VK_RIGHT,
-        PadControl::LeftShoulder => b'Q',
-        PadControl::RightShoulder => b'E',
-        PadControl::LeftStick => b'F',
-        PadControl::RightStick => b'H',
+        PadControl::Right => b'E',
+        PadControl::LeftShoulder => VK_TAB,
+        PadControl::RightShoulder => b'Q',
+        PadControl::LeftStick => VK_LSHIFT,
+        PadControl::RightStick => VK_LCONTROL,
         PadControl::LeftTrigger => b'Z',
         PadControl::RightTrigger => b'C',
         PadControl::LeftStickUp => b'W',

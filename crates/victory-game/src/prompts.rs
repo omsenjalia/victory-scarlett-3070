@@ -11,8 +11,8 @@
 use std::collections::{HashMap, HashSet};
 
 use victory_core::pad::{
-    PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
-    fallback_key,
+    PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LEFT, VK_LSHIFT, VK_RCONTROL, VK_RETURN,
+    VK_RIGHT, VK_RSHIFT, VK_TAB, VK_UP, fallback_key,
 };
 use victory_formats::gfx::{
     self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite,
@@ -147,6 +147,8 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         VK_UP => "\u{2191}",
         VK_RIGHT => "\u{2192}",
         VK_DOWN => "\u{2193}",
+        VK_LSHIFT | VK_RSHIFT => "Shift",
+        VK_LCONTROL | VK_RCONTROL => "Ctrl",
         b'A'..=b'Z' => {
             let at = usize::from(virtual_key - b'A');
             LETTERS.get(at..=at)?
@@ -559,7 +561,7 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::time::{Duration, Instant};
 
     use victory_core::pad::{PadControl, VK_BACK, VK_RETURN, fallback_key};
@@ -576,7 +578,7 @@ mod tests {
         use PadControl as C;
         let move_right_stick = [C::RightStickUp, C::RightStickLeft];
         assert_eq!(input_labels(&move_right_stick), Some(vec!["I", "J"]));
-        assert_eq!(input_labels(&[C::RightStick]), Some(vec!["H"]));
+        assert_eq!(input_labels(&[C::RightStick]), Some(vec!["Ctrl"]));
     }
 
     /// A square half an em wide on the baseline, clockwise with y up.
@@ -874,8 +876,9 @@ mod tests {
 
         let redrawn = key_caps(&icon_movie(&known_icons()), &no_arrows).unwrap();
 
-        // Icons 4 to 11 are the direction pad's, on the arrow keys.
-        redrawn_only(&redrawn, |id| !(4..=11).contains(&(id / 100)));
+        // Icons 4 to 11 are the direction pad's, on the arrow keys; 7 is
+        // D-pad Right, which is a letter (E) and draws without them.
+        redrawn_only(&redrawn, |id| !(4..=11).contains(&(id / 100)) || id / 100 == 7);
     }
 
     #[test]
@@ -911,8 +914,14 @@ mod tests {
 
         key_caps(&icon_movie(&known_icons()), &counting).unwrap();
 
-        // Arrows 4, letters 16, "Esc" and "Tab" 5 more, Enter and Backspace 2.
-        assert_eq!(asked.get(), 27);
+        // Each distinct character of the labels is asked for once.
+        let characters: HashSet<char> = ICONS
+            .iter()
+            .filter_map(|(_, controls)| input_labels(controls))
+            .flatten()
+            .flat_map(str::chars)
+            .collect();
+        assert_eq!(asked.get(), characters.len());
     }
 
     #[test]
