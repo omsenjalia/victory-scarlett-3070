@@ -1393,6 +1393,186 @@ pub(crate) fn ask_once_guards() -> u8 {
     })
 }
 
+/// (Foxhound's `GUARD_BATCH`) `VICTORY_GUARD_BATCH`: 0 off (the default), 1 on, 2 verify.
+///
+/// A submission guards the view memory its lists refresh in one go, on its own thread, right
+/// after its one asking ([`guard_batch`]), instead of each refresh guarding its own range in its
+/// own rounds of the guards' lock on whichever thread runs it. `verify`: the same, and every
+/// refresh that then answers from the bits ([`published`]) checks under the lock that no block of
+/// its range is written since (not clean, or opened, being opened or made read-only): a write the
+/// batch's publishing would hide. The count is logged; it must stay 0.
+pub(crate) fn guard_batch_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_GUARD_BATCH").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("verify") => 2,
+        _ => 0,
+    })
+}
+
+/// (`VICTORY_GUARD_BATCH`) Since the last line: batches, ranges guarded in them, blocks found
+/// written; refreshes answered from the bits that verify checked, and blocks of those found written
+/// (missed writes, must be 0).
+static BATCH_N: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// (Foxhound's `GUARD_BATCH`, fitted to `VICTORY_GUARDS_FAST`) For the ranges `(start, end)` a
+/// submission refreshes of guarded copies of view memory: what [`writes`] would guard range by
+/// range ([`guard`]) is guarded here, all of it under one hold of its ranges ([`Askings`]) and one
+/// pass of the guards' lock handed from range to range ([`guard_in`]), its written blocks noted in
+/// the journal and published ([`publish`]), as each [`writes`] of it would do. The refreshes then
+/// find those ranges published and read the journal without a lock; a block written after this (a
+/// fault, our own write, a remap) is not published any more, and its range is guarded by its own
+/// [`writes`] as before. So nothing is seen later than before, and the asking does not stand for
+/// those ranges (unlike `VICTORY_ASK_ONCE_GUARDS=1`).
+///
+/// What `VICTORY_ASK_ONCE_GUARDS` lacks, which this has: the exact refreshed ranges, not each
+/// copy's whole span; only those not published already, not in the standing asking, and known for
+/// view memory by the guards' own notes (the rest stays with `writes`); only their pages held, not
+/// all memory (with `VICTORY_ASK_HOLD_ALL=0`); one pass of the lock, not several rounds a range;
+/// the guards' protections made after each release ([`arm_deferred`]) as `GUARDS_FAST=2` needs.
+///
+/// Ported from foxhound's VIctory (`guard_ahead` / `guard_locked`, 8ecf5ab and dd8c48a), measured
+/// there on trustno1-coder/VIctory-NVIDIA (156 guarded ranges a frame, 20 ms of guarding summed).
+pub(crate) fn guard_batch(ranges: &[(usize, usize)]) {
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if guard_batch_mode() == 0 || *ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1")) {
+        return;
+    }
+    guard_batch_in(ranges);
+}
+
+/// [`guard_batch`], the switch looked at. Whether a batch was made.
+fn guard_batch_in(ranges: &[(usize, usize)]) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !light() {
+        return false;
+    }
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    {
+        // What the kernel answered stands in the journal.
+        let j = journal();
+        pieces.retain(|&(first, last)| !j.ahead.holds(first, last));
+    }
+    if pieces.len() < 2 {
+        return false;
+    }
+    // As [`writes`]: a lazy view is none to Windows yet.
+    if soft().is_none() {
+        for &(first, last) in &pieces {
+            materialize(first * PAGE, (last - first) * PAGE);
+        }
+    }
+    install();
+    // (Blocks written through our view by the heap hooks are told first.)
+    crate::heap_hooks::tell_watch();
+    {
+        // View memory by the guards' own notes, as [`guard`] knows it; the rest is left to `writes`.
+        let g = guards_timed();
+        pieces.retain(|&(first, _)| PROTECTED.any(first, first + 1) || g.protected.contains(first) || g.absent.contains(first));
+    }
+    if pieces.len() < 2 {
+        return false;
+    }
+    let blocks = merged(pieces);
+    let _held = Askings::hold_or_all(blocks.clone());
+    let mut written = Vec::new();
+    let mut deferred: Vec<(usize, usize)> = Vec::new();
+    let mut g = guards_timed();
+    for &(first, last) in &blocks {
+        let (back, w) = guard_in(g, first, last, &mut deferred);
+        g = back;
+        written.extend(w);
+    }
+    drop(g);
+    // Read-only now, before any refresh copies.
+    arm_deferred(&deferred);
+    BATCH_N[0].fetch_add(1, Relaxed);
+    BATCH_N[1].fetch_add(blocks.len() as u64, Relaxed);
+    BATCH_N[2].fetch_add(written.len() as u64, Relaxed);
+    if !written.is_empty() {
+        crate::pagekinds::found_written(written.iter().copied());
+        crate::port::census_cpu(written.iter().copied());
+        let mut j = journal_mut();
+        let now = next_asking();
+        // (As `wrote`: under the submission's asking its answers stand under this number.)
+        if j.kept {
+            j.ahead_asked = now;
+        }
+        for &page in &written {
+            j.note(page, WHOLE, now);
+        }
+        drop(j);
+        publish(&written);
+    }
+    batch_line();
+    true
+}
+
+/// (`VICTORY_GUARD_BATCH=verify`) A refresh of `[first, last)` (blocks) answered from the bits
+/// ([`published`]): no block of it still published may be open in the books (neither clean nor
+/// held absent) with no fault or put-in under way, or a write since the batch's publishing would
+/// go unseen; and the clean ones must be read-only ([`verify_clean`], which warns of its own).
+/// Returns how many such blocks there are.
+fn batch_check(first: usize, last: usize) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let missed = {
+        let g = guards_timed();
+        let missed = (first..last)
+            .filter(|&b| {
+                let books = g.clean.contains(b) || g.held.contains(b);
+                let open = OPENING.any(b, b + 1)
+                    || FIXING.any(b, b + 1)
+                    || ARMING.any(b, b + 1)
+                    || TOLD.any(b, b + 1)
+                    || BESIDE.any(b, b + 1);
+                // (A bit of those set: a fault or a put-in under way, which clears the
+                // published bit itself; the write lands after the refresh's look.)
+                !books && !open && PUBLISHED.any(b, b + 1)
+            })
+            .count() as u64;
+        // And the pages of the blocks counted clean are read-only, every view of them.
+        verify_clean(&g, first, last, &[]);
+        missed
+    };
+    BATCH_N[3].fetch_add(1, Relaxed);
+    BATCH_N[4].fetch_add(missed, Relaxed);
+    if missed != 0 {
+        tracing::warn!(first, last, missed, "VICTORY_GUARD_BATCH=verify: a published range has blocks written since");
+    }
+    batch_line();
+    missed
+}
+
+/// (`VICTORY_GUARD_BATCH`) The line, every 5 s.
+fn batch_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static DUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let due = DUE.load(Relaxed);
+    if ms < due || DUE.compare_exchange(due, ms + 5000, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let frame = crate::frame::current();
+    let frames = frame.saturating_sub(FRAME.swap(frame, Relaxed)).max(1) as f64;
+    let v: [u64; 5] = std::array::from_fn(|i| BATCH_N[i].swap(0, Relaxed));
+    tracing::info!(
+        "guards in one go a submission (VICTORY_GUARD_BATCH={}) per frame: {:.1} batches of {:.1} ranges found {:.1} blocks \
+         written; verify: {:.1} refreshes answered from the bits checked, {} blocks written since publishing (missed, must be 0)",
+        guard_batch_mode(),
+        v[0] as f64 / frames,
+        v[1] as f64 / v[0].max(1) as f64,
+        v[2] as f64 / frames,
+        v[3] as f64 / frames,
+        v[4]
+    );
+}
+
 /// (`VICTORY_ASK_ONCE_GUARDS`) The early pass's blocks of this submission, the blocks found late
 /// in the one before, and counters since the last line: early passes, blocks found early, blocks
 /// found late (by a refresh), of them also late the submission before.
@@ -1684,6 +1864,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         {
             tally(2, 1);
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+        }
+        // (`VICTORY_GUARD_BATCH=verify`) Nothing written since it was published.
+        if guard_batch_mode() == 2 {
+            batch_check(start / BLOCK, end.div_ceil(BLOCK));
         }
         let j = journal();
         return Some((next_asking(), of(&j)));
@@ -3977,6 +4161,8 @@ impl std::hash::Hasher for PageHash {
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
     crate::pagekinds::ours(crate::pagekinds::Ours::Landing, at, len);
+    // (`VICTORY_WC_SUBRANGE_NO_BACK=verify`) Pages watched there are opened for our bytes.
+    crate::wcverify::landing(at, len);
     // (Coder J) In flight until the caller's `knownwrites::landed` (the bytes are in).
     crate::knownwrites::landing(at, len);
     crate::lockmeter::note(crate::lockmeter::Source::Landing, at, len);
@@ -4128,11 +4314,30 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         return None;
     }
     install();
+    let mut deferred: Vec<(usize, usize)> = Vec::new();
+    let (g, written) = guard_in(guards_timed(), first, last, &mut deferred);
+    drop(g);
+    // (`VICTORY_GUARDS_FAST`) Read-only now, before the caller copies.
+    arm_deferred(&deferred);
+    Some(written)
+}
+
+/// [`guard`] of the blocks `[first, last)`, known to be view memory, with the guards' lock `g` held
+/// on entry; the lock (taken anew, perhaps) is handed back with the blocks written. Protections
+/// noted to be made after the lock is let go (`VICTORY_GUARDS_FAST`) are added to `deferred`;
+/// whenever this lets the lock go it makes those first ([`arm_deferred`]: no `ARMING` bit is held
+/// while this thread waits for the lock), and the caller makes the rest after its last release.
+/// Its callers hold the range ([`Asking`]).
+fn guard_in(
+    mut g: GuardsHeld,
+    first: usize,
+    last: usize,
+    deferred: &mut Vec<(usize, usize)>,
+) -> (GuardsHeld, Vec<usize>) {
     // The holes that an ordinary commit may have filled, with no word of the
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
-    let mut g = guards_timed();
     // (`VICTORY_GUARDS_FAST`, OP-lite) Nor a block a fault is opening without the lock, or one an
     // asking is making read-only without it.
     if g.clean.all(first, last)
@@ -4147,12 +4352,15 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         if verify_on(first, last) {
             verify_clean(&g, first, last, &[]);
         }
-        return Some(Vec::new());
+        return (g, Vec::new());
     }
     let unsure: Vec<_> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
     let mut came: Vec<(usize, bool)> = Vec::new();
     if !unsure.is_empty() || !crate::asked_for!("VICTORY_KEEP_GUARD_LOCK") {
         drop(g);
+        // (`GUARD_BATCH`: what an earlier range of the batch noted is made read-only first.)
+        arm_deferred(deferred);
+        deferred.clear();
         let mut uncommitted_until = first;
         for block in unsure {
             // One question for the blocks of a region.
@@ -4196,21 +4404,20 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     if verify_on(first, last) {
         verify_clean(&g, first, last, &written);
     }
-    // (`VICTORY_GUARDS_FAST`) Runs noted here, made read-only once the lock is let go.
-    let mut deferred: Vec<(usize, usize)> = Vec::new();
+    // (`VICTORY_GUARDS_FAST`) Runs noted here (`deferred`), made read-only once the lock is let go.
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
         if let Some((from, to)) = run
             && to != block
         {
             run = None;
-            if arm(&mut g, from, to, &mut deferred, &soft) {
+            if arm(&mut g, from, to, deferred, &soft) {
                 // Faults of the title's wait for the lock: each block is done on
                 // its own, and looked at anew below.
                 drop(g);
                 // (No `ARMING` bit is held while this thread waits for the lock: whoever holds it
                 // may be waiting for those bits to go.)
-                arm_deferred(&deferred);
+                arm_deferred(deferred);
                 deferred.clear();
                 g = guards_timed();
             }
@@ -4219,7 +4426,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         // written, not made read-only in this call.
         if OPENING.any(block, block + 1) || FIXING.any(block, block + 1) || ARMING.any(block, block + 1) {
             if let Some((from, to)) = run.take() {
-                arm(&mut g, from, to, &mut deferred, &soft);
+                arm(&mut g, from, to, deferred, &soft);
             }
             continue;
         }
@@ -4228,7 +4435,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         // is (`OPENING`).
         if unsettled(block, block + 1) {
             if let Some((from, to)) = run.take() {
-                arm(&mut g, from, to, &mut deferred, &soft);
+                arm(&mut g, from, to, deferred, &soft);
             }
             continue;
         }
@@ -4241,7 +4448,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             // because one could not be made so. (Or clean, and bytes were put
             // in beside the guard: it stays.)
             if let Some((from, to)) = run.take() {
-                arm(&mut g, from, to, &mut deferred, &soft);
+                arm(&mut g, from, to, deferred, &soft);
             }
             if g.clean.contains(block) {
                 continue;
@@ -4252,18 +4459,15 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
-            arm(&mut g, from, to, &mut deferred, &soft);
+            arm(&mut g, from, to, deferred, &soft);
         }
     }
     if let Some((from, to)) = run {
-        arm(&mut g, from, to, &mut deferred, &soft);
+        arm(&mut g, from, to, deferred, &soft);
     }
-    drop(g);
-    // (`VICTORY_GUARDS_FAST`) Read-only now, before the caller copies.
-    arm_deferred(&deferred);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
-    Some(written)
+    (g, written)
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -5644,7 +5848,13 @@ pub fn title_memory_freed(at: usize, len: usize) {
     } else {
         0
     };
-    crate::shadow::write_combined_freed(at, len);
+    // (A placeholder's parts are noted apart: the whole allocation is let go.)
+    let wc_len = if len != 0 || !crate::shadow::title_memory_write_combined_wanted() {
+        len
+    } else {
+        allocation_end(at, at).saturating_sub(at)
+    };
+    crate::shadow::write_combined_freed(at, wc_len);
     crate::shadow::gpu_readonly_freed(at, ro_len);
     // What is in place there (`crate::inplace`) is let go as well: the
     // tables forgot it only when the runtime mapped other pages, so after a
@@ -9080,6 +9290,20 @@ mod fast_tests {
     /// twice opened without the lock (`=2`, `verify2`).
     #[test]
     fn guards_fast_misses_no_write() {
+        misses_no_write(false);
+    }
+
+    /// (`VICTORY_GUARD_BATCH`) The same, with half the askings preceded by a batch of guards
+    /// ([`guard_batch_in`]) of three ranges of the two views, the asking then answered from the
+    /// published bits; after each such asking the verify check ([`batch_check`]) finds no block
+    /// published that is written since. (A batch that guards without noting its written blocks in
+    /// the journal, or publishes before its protections are made, fails this.)
+    #[test]
+    fn guard_batch_misses_no_write() {
+        misses_no_write(true);
+    }
+
+    fn misses_no_write(batched: bool) {
         use std::io::{Read, Seek, Write};
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile};
@@ -9132,6 +9356,7 @@ mod fast_tests {
             };
             let mut missed = 0usize;
             let mut kernel_reads = 0u64;
+            let (mut batches, mut checked_missed) = (0u64, 0u64);
             for round in 0..6u64 {
                 let stop = std::sync::Arc::new(AtomicBool::new(false));
                 let done = std::sync::Arc::new(AtomicU64::new(0));
@@ -9206,6 +9431,21 @@ mod fast_tests {
                 let mut n = 0u32;
                 while began.elapsed() < std::time::Duration::from_millis(150) {
                     n += 1;
+                    if batched && n % 4 < 2 {
+                        let ranges = [
+                            (view, view + 3 * BLOCK),
+                            (view + 5 * BLOCK, view + BLOCKS * BLOCK),
+                            (second, second + HALF * BLOCK),
+                        ];
+                        if guard_batch_in(&ranges) {
+                            batches += 1;
+                        }
+                        for (a, b) in ranges {
+                            if published(a, b) {
+                                checked_missed += batch_check(a / BLOCK, b.div_ceil(BLOCK));
+                            }
+                        }
+                    }
                     if n % 2 == 0 {
                         take(view, BLOCKS * BLOCK, &mut copy);
                     } else {
@@ -9274,6 +9514,11 @@ mod fast_tests {
             );
             assert!(kernel_reads > 0, "the kernel read");
             assert_eq!(missed, 0, "mode {mode}: blocks whose writes no asking reported");
+            if batched {
+                eprintln!("mode {mode}: batches {batches}, published blocks written since (verify) {checked_missed}");
+                assert!(batches > 0, "batches were made");
+                assert_eq!(checked_missed, 0, "mode {mode}: published blocks written since");
+            }
             if mode & 1 != 0 {
                 assert!(now[0] > ever[0], "faults opened blocks without the lock");
                 assert!(now[1] > ever[1], "askings armed blocks without the lock");

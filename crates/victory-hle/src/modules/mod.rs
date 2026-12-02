@@ -22,6 +22,8 @@ pub mod dstorage;
 #[cfg(windows)]
 pub mod fidelityfx; // (fox DLSS) the title's FidelityFX upscaler calls, DLSS in place of its dispatch
 #[cfg(windows)]
+pub mod rtbuild; // (blackbebecomp) XboxBvhBuilder calls tell the host what was built (VICTORY_RT_NATIVE=1)
+#[cfg(windows)]
 pub mod files;
 pub mod gameinput;
 #[cfg(windows)]

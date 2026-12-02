@@ -152,6 +152,40 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
     unsafe { write_code(site, &call) }
 }
 
+/// The thunk of [`replace_call`]: `prelude`, then `mov rax, to; jmp rax`.
+fn tail_thunk(prelude: &[u8], to: usize) -> Vec<u8> {
+    let mut c = prelude.to_vec();
+    c.extend([0x48, 0xB8]);
+    c.extend((to as u64).to_le_bytes());
+    c.extend([0xFF, 0xE0]);
+    c
+}
+
+/// Replaces the `call target` at `site` by a call to a thunk that runs
+/// `prelude` (register moves, typically non-volatile registers of the caller
+/// into argument registers) and tail-jumps to `to`, a Win64 function of ours
+/// that returns to `site + 5` in place of `target`. The caller's stack is as
+/// for `target` (return address pushed, its shadow space reserved), so `to`
+/// sees a normal entry. Only for a target the caller treats as an opaque
+/// call (it keeps nothing in volatile registers across it). Refuses (and
+/// changes nothing) unless the 5 bytes there are that call.
+///
+/// # Safety
+/// `site` is mapped title code that no thread runs yet; `to` follows the
+/// Win64 convention and leaves non-volatile registers as it found them.
+pub unsafe fn replace_call(site: usize, target: usize, prelude: &[u8], to: usize) -> Result<()> {
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+    if !is_call_to(found, site, target) {
+        bail!("bytes at {site:#x} are {found:02x?}, not a call to {target:#x}");
+    }
+    let thunk = place(site, &tail_thunk(prelude, to))?;
+    let mut call = vec![0xE8];
+    call.extend(rel32(site + 5, thunk)?);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(site, &call) }
+}
+
 /// Turns the function entry at `entry`, whose first bytes must be
 /// `prologue` (whole instructions, position independent, at least 5
 /// bytes), into a jump to a thunk that runs `before`, then the prologue,
@@ -303,6 +337,38 @@ mod tests {
         assert_eq!((seen[0].rcx, seen[0].rdx, seen[0].r8, seen[0].r9), (1, 2, 3, 4));
         assert_eq!(seen[0].ret as usize, site + 5);
         assert_eq!((seen[1].rcx, seen[1].r9), (5, 8));
+    }
+
+    extern "C" fn doubled(x: u64) -> u64 {
+        x * 2
+    }
+
+    #[test]
+    fn a_replaced_call_runs_ours_with_the_prelude_instead_of_the_target() {
+        let t = target as *const () as usize;
+        // push rdi; mov rdi, rcx; sub rsp,0x20; call target; add rsp,0x20; pop rdi; ret
+        let mut code = vec![0x57, 0x48, 0x89, 0xCF, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0, 0, 0, 0];
+        code.extend([0x48, 0x83, 0xC4, 0x20, 0x5F, 0xC3]);
+        let probe = crate::tls::near(t, 0).unwrap() as usize;
+        code[9..13].copy_from_slice(&rel32(probe + 13, t).unwrap());
+        // SAFETY: our fresh page.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), probe as *mut u8, code.len()) };
+        let mut old = 0;
+        // SAFETY: our page.
+        unsafe { VirtualProtect(probe as _, 4096, PAGE_EXECUTE_READ, &mut old) };
+        let f: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(probe) };
+        let site = probe + 8;
+        let to = doubled as *const () as usize;
+        // Wrong target: refused, nothing changed.
+        // SAFETY: our page, not running.
+        assert!(unsafe { replace_call(site, t + 1, &[0x48, 0x89, 0xF9], to) }.is_err());
+        // SAFETY: as above.
+        assert_eq!(unsafe { std::slice::from_raw_parts(site as *const u8, 5) }, &code[8..13]);
+        // mov rcx, rdi: our function gets the caller's rdi.
+        // SAFETY: our page, not running.
+        unsafe { replace_call(site, t, &[0x48, 0x89, 0xF9], to) }.unwrap();
+        assert_eq!(f(21), 42);
+        assert_eq!(f(5), 10);
     }
 
     #[test]

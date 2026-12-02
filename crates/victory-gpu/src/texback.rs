@@ -518,31 +518,224 @@ fn with_tiled_scratch<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     })
 }
 
+/// `VICTORY_TEXBACK_ASYNC`: 0 off (the default), 1 exact, 2 mandy's.
+///
+/// Writing a read-back into title memory takes the lock against mapping
+/// changes ([`crate::watch::title_memory_reading`]); while the title streams
+/// it changes mappings all the time, and the thread that lands flights waited
+/// 100-400 ms for that lock in some frames there (mandy's runs, 16 GB PC),
+/// with every other landing behind it. With the switch the landing thread
+/// only copies the texels out of the read-back buffer ([`land_relayed`]);
+/// the waiting, tiling and writing go to a thread of their own ([`writer`]),
+/// and of several copies of one texture waiting there only the newest is
+/// written (it covers the same subresources, so title memory ends the same).
+///
+/// `1`: exact. The landing thread waits for those writes before it tells the
+/// title anything (a fence signal), before a write of its own into memory a
+/// waiting read-back covers, and before the landing ends (which is what
+/// submissions that read that memory wait for): only the tiling and the lock
+/// wait overlap the rest of the landing. A read-back landed on any other path
+/// waits for the writer first, so no older one is written over a newer one.
+/// `2`: as mandy has it, not waited for by the landing: the title (or a
+/// submission that refreshes that memory) may see the texture a landing
+/// later. NOT exact; for measuring what the stall costs.
+///
+/// Ported from mandy's leonida d3d12 tree (`LEONIDA_TEXBACK_ASYNC`,
+/// `gpu/texback.rs`, NotRexed and contributors), with the exact mode added.
+pub(crate) fn async_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_TEXBACK_ASYNC").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// A read-back's texels taken out of its buffer, for [`writer`].
+struct Landing {
+    data: Vec<u8>,
+    footprints: Arc<Footprints>,
+    layout: victory_formats::texture::Layout,
+    ticket: Arc<Ticket>,
+}
+
+/// [`writer`]'s queue: what waits, the ranges of what waits or is being
+/// written, and the word for both.
+struct Queue {
+    waiting: Mutex<(Vec<Landing>, Vec<(usize, usize)>)>,
+    moved: std::sync::Condvar,
+    written: std::sync::Condvar,
+}
+
+/// Since the start: read-backs given to the writer, those written, those
+/// left out for a newer one of the same texture, and waits for it.
+static ASYNC_N: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Of landings with these ranges, in order: the indices of those to write,
+/// the last of each range ([`async_mode`]). A later read-back of the same
+/// texture covers every subresource an earlier one does.
+fn newest_of_each(ranges: &[(usize, usize)]) -> Vec<usize> {
+    (0..ranges.len()).filter(|&i| !ranges[i + 1..].contains(&ranges[i])).collect()
+}
+
+/// The thread that writes read-backs into title memory ([`async_mode`]),
+/// started at the first; `None` if it could not be.
+fn writer() -> Option<&'static Queue> {
+    static QUEUE: OnceLock<Option<&'static Queue>> = OnceLock::new();
+    *QUEUE.get_or_init(|| {
+        let queue: &'static Queue = Box::leak(Box::new(Queue {
+            waiting: Mutex::new((Vec::new(), Vec::new())),
+            moved: std::sync::Condvar::new(),
+            written: std::sync::Condvar::new(),
+        }));
+        std::thread::Builder::new()
+            .name("victory-texback".into())
+            .spawn(move || {
+                loop {
+                    let (jobs, n) = {
+                        let mut w = queue.waiting.lock().unwrap_or_else(|e| e.into_inner());
+                        while w.0.is_empty() {
+                            w = queue.moved.wait(w).unwrap_or_else(|e| e.into_inner());
+                        }
+                        let jobs = std::mem::take(&mut w.0);
+                        let n = jobs.len();
+                        (jobs, n)
+                    };
+                    let ranges: Vec<(usize, usize)> = jobs.iter().map(|j| (j.ticket.at, j.ticket.end)).collect();
+                    let keep = newest_of_each(&ranges);
+                    ASYNC_N[2].fetch_add((n - keep.len()) as u64, Ordering::Relaxed);
+                    for i in keep {
+                        let job = &jobs[i];
+                        // (However it ends, the ranges are given up below.)
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            write(&job.data, &job.footprints, &job.layout, &job.ticket)
+                        }));
+                        ASYNC_N[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    let mut w = queue.waiting.lock().unwrap_or_else(|e| e.into_inner());
+                    for r in &ranges {
+                        if let Some(at) = w.1.iter().position(|x| x == r) {
+                            w.1.swap_remove(at);
+                        }
+                    }
+                    drop(w);
+                    queue.written.notify_all();
+                }
+            })
+            .ok()
+            .map(|_| queue)
+    })
+}
+
+/// Until every read-back given to the writer is in title memory
+/// ([`async_mode`]); with `range`, only if one of them covers part of it.
+pub(crate) fn drain(range: Option<(usize, usize)>) {
+    if async_mode() == 0 {
+        return;
+    }
+    let Some(queue) = writer() else {
+        return;
+    };
+    let meets = |pending: &[(usize, usize)]| match range {
+        Some((at, end)) => pending.iter().any(|&(a, b)| a < end && at < b),
+        None => !pending.is_empty(),
+    };
+    let mut w = queue.waiting.lock().unwrap_or_else(|e| e.into_inner());
+    if !meets(&w.1) {
+        return;
+    }
+    ASYNC_N[3].fetch_add(1, Ordering::Relaxed);
+    while meets(&w.1) {
+        w = queue.written.wait(w).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// [`land`] by the thread that lands flights: with [`async_mode`], its
+/// texels are copied out of the read-back buffer here and written by
+/// [`writer`]; else as [`land`].
+pub(crate) fn land_relayed(back: &Back) {
+    let queue = if async_mode() != 0 { writer() } else { None };
+    let Some(queue) = queue else {
+        return land(back);
+    };
+    if !back.ticket.valid.load(Ordering::Acquire) {
+        return land(back);
+    }
+    let capacity = back.buffer.capacity() as usize;
+    let needed = back
+        .footprints
+        .subresources
+        .iter()
+        .map(|(f, rows)| f.Offset as usize + f.Footprint.RowPitch as usize * *rows as usize * f.Footprint.Depth as usize)
+        .max()
+        .unwrap_or(0);
+    if needed > capacity || back.buffer.data().is_null() {
+        return land(back);
+    }
+    // SAFETY: persistently mapped `D3D12_HEAP_TYPE_READBACK` buffer of
+    // `capacity` bytes, written by the GPU list whose fence has completed.
+    let data = unsafe { std::slice::from_raw_parts(back.buffer.data(), needed) }.to_vec();
+    let landing = Landing { data, footprints: back.footprints.clone(), layout: back.layout.clone(), ticket: back.ticket.clone() };
+    let mut w = queue.waiting.lock().unwrap_or_else(|e| e.into_inner());
+    w.1.push((back.ticket.at, back.ticket.end));
+    w.0.push(landing);
+    drop(w);
+    queue.moved.notify_one();
+    let n = ASYNC_N[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(1024) {
+        let v: [u64; 4] = std::array::from_fn(|i| ASYNC_N[i].load(Ordering::Relaxed));
+        tracing::info!(
+            given = v[0],
+            written = v[1],
+            left_for_newer = v[2],
+            waited = v[3],
+            "texture read-backs written by their own thread (VICTORY_TEXBACK_ASYNC={})",
+            async_mode()
+        );
+    }
+}
+
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
+    // (`VICTORY_TEXBACK_ASYNC`) An older read-back still waiting is never
+    // written over this one.
+    drain(None);
+    let capacity = back.buffer.capacity() as usize;
+    let data = back.buffer.data();
+    if data.is_null() {
+        return;
+    }
+    // SAFETY: persistently mapped `D3D12_HEAP_TYPE_READBACK` buffer of
+    // `capacity` bytes, written by the GPU list whose fence has completed.
+    let bytes = unsafe { std::slice::from_raw_parts(data, capacity) };
+    write(bytes, &back.footprints, &back.layout, &back.ticket);
+}
+
+/// Tiles a read-back's texels (`data`, the read-back buffer's bytes from its
+/// start) into its title allocation.
+fn write(data: &[u8], footprints: &Footprints, layout: &victory_formats::texture::Layout, ticket: &Ticket) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
     let _mapping = crate::watch::title_memory_reading();
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-    if !back.ticket.valid.load(Ordering::Acquire) {
+    if !ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
             tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
         }
         return;
     }
-    let (at, end) = back.range();
+    let (at, end) = (ticket.at, ticket.end);
     let size = end - at;
-    let data = back.buffer.data();
-    let capacity = back.buffer.capacity() as usize;
+    let capacity = data.len();
     let landed = with_tiled_scratch(size, |tiled| {
         // Keep title bytes the subresources do not cover.
         if !crate::host::read_into(at as *const u8, tiled) {
             return false;
         }
         let title = same().then(|| tiled.to_vec());
-        for (i, (footprint, rows)) in back.footprints.subresources.iter().enumerate() {
-            let mips = back.footprints.mips;
+        for (i, (footprint, rows)) in footprints.subresources.iter().enumerate() {
+            let mips = footprints.mips;
             let (mip, slice) = (i as u32 % mips, i as u32 / mips);
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
@@ -551,10 +744,8 @@ pub(crate) fn land(back: &Back) {
             if offset.saturating_add(len) > capacity {
                 return false;
             }
-            // SAFETY: persistently mapped `D3D12_HEAP_TYPE_READBACK` buffer of
-            // `capacity` bytes, written by the GPU list whose fence has completed.
-            let linear = unsafe { std::slice::from_raw_parts(data.add(offset), len) };
-            if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, pitch * (*rows as usize)) {
+            let linear = &data[offset..offset + len];
+            if let Err(e) = layout.tile(tiled, mip, slice, linear, pitch, pitch * (*rows as usize)) {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
                 return false;
@@ -607,6 +798,18 @@ fn same() -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// (`VICTORY_TEXBACK_ASYNC`) Of read-backs waiting for the writer, only
+    /// the newest of each texture is written, the others in their order.
+    #[test]
+    fn only_the_newest_read_back_of_a_texture_is_written() {
+        use super::newest_of_each;
+        assert_eq!(newest_of_each(&[]), Vec::<usize>::new());
+        assert_eq!(newest_of_each(&[(1, 2)]), [0]);
+        assert_eq!(newest_of_each(&[(1, 2), (3, 4), (1, 2), (5, 6), (3, 4)]), [2, 3, 4]);
+        // Overlapping but not the same texture: both, in order.
+        assert_eq!(newest_of_each(&[(1, 4), (2, 3)]), [0, 1]);
+    }
+
     use super::*;
     use windows::core::Interface;
 

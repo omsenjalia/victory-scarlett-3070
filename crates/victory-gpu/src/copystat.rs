@@ -1554,6 +1554,8 @@ fn log_memory() {
             mb(w[7]),
         );
     }
+    // (VICTORY_WINDOWS_SPARSE) What the windows made tile by tile hold, and the MB saved.
+    crate::sparse::line();
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
          memory that is in more than one window, and is copied once for each); host lists never \

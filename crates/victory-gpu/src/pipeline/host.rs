@@ -2023,8 +2023,10 @@ mod tests {
             tables: crate::draw::TablePlan::new(&[], &[], None),
             stores,
             stores_by_address: false,
+            stores_past_views: stores,
             writes: stores,
             picks: Default::default(),
+            bound: Default::default(),
         }));
         Arc::new(Shader {
             stage,

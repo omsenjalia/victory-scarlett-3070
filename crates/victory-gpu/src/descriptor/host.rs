@@ -3176,28 +3176,13 @@ fn dynamic_slots_for(count: u32, null: u32, requested: Option<u32>) -> (u32, boo
 ///
 /// (merge) OP-lite's defaults are kept: without `VICTORY_DYNAMIC_SLOTS` a
 /// capped host gets [`DYNAMIC`] as before; main's spare headroom there is
-/// `VICTORY_T1_DYNAMIC_SPARE=1` (on in tests). OP-lite's
-/// `VICTORY_CHUNK_COUNT` scaling comes first.
+/// `VICTORY_T1_DYNAMIC_SPARE=1` (on in tests).
+///
+/// (ghidra-thin 5.C.2) The slots no longer scale with `VICTORY_CHUNK_COUNT`:
+/// that assumed 32 chunks of 256 KiB, and this build's config already has
+/// 216 x 128 KiB, so `VICTORY_CHUNK_COUNT=64` changed only our slots (2^19)
+/// and not the title's pool. `VICTORY_DYNAMIC_SLOTS` is the one control.
 fn dynamic_slots(count: u32, null: u32, requested: Option<u32>) -> u32 {
-    // (Fox port C2, from victory-dev; F19 `VICTORY_CHUNK_COUNT=N`, unset = fox)
-    // The title's view heap spans its chunk segment: 8,192 slots per 256 KiB
-    // chunk (32 chunks = 2^18). With more chunks asked for and no
-    // `VICTORY_DYNAMIC_SLOTS`, the dynamic slots scale with them (on a capped
-    // host heap at most half of it, as in the old tree).
-    static SCALED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    let scaled = *SCALED.get_or_init(|| {
-        if std::env::var_os("VICTORY_DYNAMIC_SLOTS").is_some() {
-            return None;
-        }
-        let n = std::env::var("VICTORY_CHUNK_COUNT").ok().and_then(|v| v.trim().parse::<u32>().ok())?.clamp(5, 120);
-        tracing::warn!(chunks = n, slots = n * 8192, "dynamic descriptor slots scaled with VICTORY_CHUNK_COUNT (8,192 a chunk)");
-        Some(n * 8192)
-    });
-    if requested.is_none()
-        && let Some(slots) = scaled
-    {
-        return if null == 0 { slots.clamp(DYNAMIC, 1 << 21) } else { slots.clamp(DYNAMIC, (null / 2).max(DYNAMIC)) };
-    }
     static SPARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let spare = cfg!(test) || *SPARE.get_or_init(|| std::env::var_os("VICTORY_T1_DYNAMIC_SPARE").is_some_and(|v| v == "1"));
     if requested.is_none() && null < PORTABLE_VIEWS && !spare {
@@ -3216,6 +3201,33 @@ fn dynamic_slots(count: u32, null: u32, requested: Option<u32>) -> u32 {
         });
     }
     extra
+}
+
+/// (`VICTORY_DYNAMIC_LEASE`) Slots a thread leases at a time, and the most
+/// a table takes out of a lease.
+const LEASE: u32 = 512;
+const LEASE_MOST: u32 = 128;
+
+thread_local! {
+    /// (`VICTORY_DYNAMIC_LEASE`) This thread's lease: the heap (its id; 0:
+    /// none), the next slot, the end. Plain data: nothing runs when the
+    /// thread ends, and what the lease still held then stays taken (at most
+    /// [`LEASE`] slots).
+    static DYNAMIC_LEASE: std::cell::Cell<(u64, u32, u32)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// Whether dynamic slots come out of per-thread leases
+/// (`VICTORY_DYNAMIC_LEASE=1`; off by default: one search under the heap's
+/// lock each, as before). Every draw that makes a table asks for slots, from
+/// the threads that translate lists; there one search under one lock each
+/// was 11% of the process's samples, three quarters of it waiting for that
+/// lock. Which slots a table gets changes, not what they show.
+///
+/// Ported from mandy's leonida d3d12 tree (`LEONIDA_DYNAMIC_LEASE`,
+/// `gpu/descriptor/host.rs`).
+fn lease_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DYNAMIC_LEASE").is_some_and(|v| v == "1"))
 }
 
 impl HostHeap {
@@ -3562,7 +3574,46 @@ impl HostHeap {
 
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
+    ///
+    /// (`VICTORY_DYNAMIC_LEASE=1`) A table of up to [`LEASE_MOST`] slots
+    /// comes out of this thread's lease of [`LEASE`] slots, with no lock; the
+    /// lock of the search ([`HostHeap::dynamic_locked`]) is taken once a
+    /// lease. What a lease has not given out goes back when the thread takes
+    /// its next one (of the same heap).
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        if self.sampler || n == 0 || n > self.dynamic {
+            return None;
+        }
+        if n > LEASE_MOST || !lease_on() {
+            return self.dynamic_locked(n);
+        }
+        self.dynamic_leased(n)
+    }
+
+    /// [`HostHeap::dynamic`] out of this thread's lease (`n` at most [`LEASE_MOST`]).
+    fn dynamic_leased(&self, n: u32) -> Option<u32> {
+        let heap = self.id;
+        let (owner, next, end) = DYNAMIC_LEASE.get();
+        if owner == heap && end - next >= n {
+            DYNAMIC_LEASE.set((owner, next + n, end));
+            return Some(next);
+        }
+        // A new lease; what is left of the old one (of this heap) goes back.
+        // A whole lease when there is room for one, else just this table.
+        let (first, leased) = match self.dynamic_locked(LEASE) {
+            Some(first) => (first, LEASE),
+            None => (self.dynamic_locked(n)?, n),
+        };
+        if owner == heap && end > next {
+            // (Never written by a table: nothing of theirs to retire.)
+            self.release(heap, next, end - next, false);
+        }
+        DYNAMIC_LEASE.set((heap, first + n, first + leased));
+        Some(first)
+    }
+
+    /// [`HostHeap::dynamic`] by the search under the lock.
+    fn dynamic_locked(&self, n: u32) -> Option<u32> {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
@@ -5272,17 +5323,16 @@ impl HostHeap {
         crate::drawmeter::add(C::MlCalls, 1);
         let keep = list_views_keep();
         LIST_VIEWS.with(|views| {
-            let mut views = views.borrow_mut();
-            if views.is_none() {
-                *views = Some(ListViews::new()?);
-            }
-            let views = views.as_mut()?;
+            let mut sets = views.borrow_mut();
+            let views = views_for(&mut sets, recording)?;
             if views.recording != recording {
                 views.recording = recording;
                 views.lists += 1;
+                TURNS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // (`VICTORY_LIST_VIEWS_KEEP`) Kept over a few recordings of
                 // this thread, then let go (they hold their resources).
                 if keep == 0 || views.lists > KEEP_LISTS {
+                    TURNS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
                         crate::drawmeter::add(C::MlClears, 1);
@@ -5529,20 +5579,21 @@ impl HostHeap {
         }
         let keep = list_views_keep();
         LIST_VIEWS.with(|views| {
-            let mut views = views.borrow_mut();
-            if views.is_none() {
-                *views = Some(ListViews::new()?);
-            }
-            let views = views.as_mut()?;
+            let mut sets = views.borrow_mut();
+            let views = views_for(&mut sets, recording)?;
             if views.recording != recording {
                 // The thread's list views are made again for this list: what
                 // the list before asked of them is done first.
                 if let Some(before) = views.fills.take() {
+                    let began = std::time::Instant::now();
                     before.wait(1);
+                    TURNS[2].fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 views.recording = recording;
                 views.lists += 1;
+                TURNS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if keep == 0 || views.lists > KEEP_LISTS {
+                    TURNS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     views.made.clear();
                     views.lists = 1;
                 }
@@ -5877,6 +5928,31 @@ impl HostHeap {
                 Some(&desc),
                 self.at(index),
             )
+        };
+        self.put(index);
+        self.clear_twin(index);
+        self.write_stride(index, 0);
+        self.keep(index, None);
+    }
+
+    /// Makes slot `index` (a dynamic one) the view of the PC ray-tracing
+    /// structure at `location` (0: of none, which every ray misses). Whoever
+    /// made the structure holds it. (fxceless/blackbebecomp 52c867c,
+    /// `VICTORY_RT_NATIVE`.)
+    pub(crate) fn structure_at(&self, index: u32, location: u64) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: location },
+            },
+        };
+        // SAFETY: a slot of our heap; a structure's view names no resource.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index))
         };
         self.put(index);
         self.clear_twin(index);
@@ -7890,6 +7966,17 @@ impl Copied<'_> {
 /// Most of a changed page is as it was: it is looked at sixteen records at a
 /// time.
 fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
+    #[cfg(target_arch = "x86_64")]
+    if step == 32 && last.len() == records.len() && crate::shadow::avx2_compare() {
+        // SAFETY: the processor has AVX2; `last` and `records` are of one length.
+        unsafe { changed_records_avx2_32(last, records, first, out) };
+        return;
+    }
+    changed_records_scalar(last, records, step, first, out);
+}
+
+/// [`changed_records`], one record at a time after a compare of sixteen.
+fn changed_records_scalar(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
     for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {
@@ -7905,9 +7992,86 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
     }
 }
 
+/// [`changed_records`] of 32-byte records with AVX2, four at a time: one combined compare, and a
+/// record that differs is stored from the vector already loaded (`VICTORY_AVX2_COMPARE`; from
+/// ProjectLeonida/mandy 08a1cc4a, D3D12-GPU-CHANGED-RECORDS-AVX2).
+///
+/// # Safety
+/// AVX2; `last` and `records` are of one length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_records_avx2_32(last: &mut [u8], records: &[u8], first: u32, out: &mut Vec<u32>) {
+    use std::arch::x86_64::{__m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_storeu_si256};
+    let count = last.len() / 32;
+    let dst = last.as_mut_ptr();
+    let src = records.as_ptr();
+    let mut i = 0usize;
+    while i + 4 <= count {
+        let base = i * 32;
+        // SAFETY: `i + 4 <= count`, so `base + 128 <= last.len() == records.len()`.
+        unsafe {
+            let o: [__m256i; 4] = std::array::from_fn(|k| _mm256_loadu_si256(dst.add(base + 32 * k) as *const __m256i));
+            let n: [__m256i; 4] = std::array::from_fn(|k| _mm256_loadu_si256(src.add(base + 32 * k) as *const __m256i));
+            let e: [__m256i; 4] = std::array::from_fn(|k| _mm256_cmpeq_epi8(o[k], n[k]));
+            let all = _mm256_and_si256(_mm256_and_si256(e[0], e[1]), _mm256_and_si256(e[2], e[3]));
+            if _mm256_movemask_epi8(all) != -1 {
+                for k in 0..4 {
+                    if _mm256_movemask_epi8(e[k]) != -1 {
+                        _mm256_storeu_si256(dst.add(base + 32 * k) as *mut __m256i, n[k]);
+                        out.push(first + (i + k) as u32);
+                    }
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < count {
+        let base = i * 32;
+        // SAFETY: `i < count`, so `base + 32 <= last.len() == records.len()`.
+        unsafe {
+            let o = _mm256_loadu_si256(dst.add(base) as *const __m256i);
+            let n = _mm256_loadu_si256(src.add(base) as *const __m256i);
+            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(o, n)) != -1 {
+                _mm256_storeu_si256(dst.add(base) as *mut __m256i, n);
+                out.push(first + i as u32);
+            }
+        }
+        i += 1;
+    }
+}
+
 #[cfg(test)]
 mod changed_records_tests {
     use super::changed_records;
+
+    /// The AVX2 form gives the plain one's records and bytes (`VICTORY_AVX2_COMPARE`).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_records_are_the_plain_ones() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for count in [0usize, 1, 3, 4, 5, 17, 128, 2048] {
+            let mut seed = 11u64;
+            let mut random = move || {
+                seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+                (seed >> 33) as usize
+            };
+            let last: Vec<u8> = (0..32 * count).map(|_| random() as u8).collect();
+            let mut now = last.clone();
+            for slot in 0..count {
+                if random() % 5 == 0 {
+                    now[slot * 32 + random() % 32] ^= 1 + (random() % 255) as u8;
+                }
+            }
+            let (mut a, mut b) = (last.clone(), last.clone());
+            let (mut out_a, mut out_b) = (Vec::new(), Vec::new());
+            super::changed_records_scalar(&mut a, &now, 32, 7, &mut out_a);
+            // SAFETY: the processor has AVX2; one length.
+            unsafe { super::changed_records_avx2_32(&mut b, &now, 7, &mut out_b) };
+            assert_eq!((out_a, a), (out_b, b), "{count} records");
+        }
+    }
 
     #[test]
     fn changed_records_are_those_that_differ_one_by_one() {
@@ -10378,6 +10542,52 @@ void main() {
         assert!(heap.kept_in(attached).is_some());
     }
 
+    /// (`VICTORY_DYNAMIC_LEASE`) Tables out of a thread's lease: no two
+    /// overlap, each taken until released; a table too long for what is left
+    /// takes a new lease and gives the rest of the old one back; another
+    /// heap's lease is not this heap's; a thread's lease is its own.
+    #[test]
+    fn dynamic_slots_come_out_of_a_lease() {
+        let (Some(a), Some(b)) = (HostHeap::new(false, 4), HostHeap::new(false, 4)) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        if a.dynamic < 4 * LEASE {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let all = a.free.load(Relaxed);
+        let t1 = a.dynamic_leased(3).unwrap();
+        // The whole lease is taken at once.
+        assert_eq!(a.free.load(Relaxed), all - LEASE);
+        let t2 = a.dynamic_leased(LEASE_MOST).unwrap();
+        assert_eq!(t2, t1 + 3, "the next table follows in the lease");
+        // Another heap: its own lease; this one's stays.
+        let other = b.dynamic_leased(5).unwrap();
+        assert_eq!(b.free.load(Relaxed), b.dynamic - LEASE);
+        assert_eq!(other, b.count);
+        // Back to `a`: a new lease (the thread's lease is `b`'s now), the old one's rest stays taken.
+        let t3 = a.dynamic_leased(4).unwrap();
+        assert!(t3 >= t1 + LEASE, "a new lease past the first");
+        assert_eq!(a.free.load(Relaxed), all - 2 * LEASE);
+        // What is left of it is too short for this: another lease, the rest given back.
+        let used = 4 + (LEASE - 4) / LEASE_MOST * LEASE_MOST;
+        for _ in 0..(LEASE - 4) / LEASE_MOST {
+            a.dynamic_leased(LEASE_MOST).unwrap();
+        }
+        let t4 = a.dynamic_leased(LEASE_MOST).unwrap();
+        assert!(t4 >= t3 + LEASE || t4 + LEASE_MOST <= t3);
+        assert_eq!(a.free.load(Relaxed), all - 3 * LEASE + (LEASE - used));
+        // Tables release their own slots.
+        a.release(a.id(), t1, 3, true);
+        a.release(a.id(), t2, LEASE_MOST, true);
+        assert_eq!(a.free.load(Relaxed), all - 3 * LEASE + (LEASE - used) + 3 + LEASE_MOST);
+        // Another thread leases elsewhere.
+        let (t5, first_free) = std::thread::scope(|s| s.spawn(|| (a.dynamic_leased(1).unwrap(), ())).join().unwrap());
+        let _ = first_free;
+        assert!(!(t4..t4 + LEASE).contains(&t5) || t5 >= t4 + LEASE_MOST, "not in this thread's lease's given part");
+    }
+
     #[test]
     fn dynamic_search_can_find_a_run_across_the_cursor() {
         let Some(heap) = HostHeap::new(false, 4) else {
@@ -11639,6 +11849,8 @@ pub(crate) fn flush_copies(batch: &mut CopyBatch) {
 /// copies its descriptor.
 struct ListViews {
     recording: u64,
+    /// (`VICTORY_LIST_VIEWS_OWN`) When this thread last used it (a count).
+    used: u64,
     /// (`VICTORY_FILL_ASIDE`) The current recording's fills.
     fills: Option<std::sync::Arc<super::fill::Fills>>,
     /// Recordings since `made` was last emptied.
@@ -11668,7 +11880,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, fills: None, lists: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, used: 0, fills: None, lists: 0, heap, step, start, made: Default::default() })
         }
     }
 
@@ -11680,14 +11892,85 @@ impl ListViews {
 }
 
 thread_local! {
-    static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+    /// One set, or with `VICTORY_LIST_VIEWS_OWN` up to [`list_views_own`].
+    static LIST_VIEWS: std::cell::RefCell<Vec<ListViews>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `VICTORY_LIST_VIEWS_OWN=1` (default off; `=N`, 2 to 16: N sets): a
+/// thread keeps 4 sets of list views ([`ListViews`]), each for one
+/// recording, the least recently used one turned to a recording it has no
+/// set for. Without it a thread has one set, and every turn to another
+/// recording waits for the fill jobs of the one before
+/// (`VICTORY_FILL_ASIDE`) and forgets the views made (unless
+/// `VICTORY_LIST_VIEWS_KEEP`); with `VICTORY_THIN` a list's pieces make a
+/// thread turn between open recordings about twice a list (thin-cost C1),
+/// and a recording it comes back to makes its views again. Exact: a set's
+/// slots are written only for its own recording, so coming back to it is
+/// what staying with it was; a set turned to another recording does what
+/// the one set did at every turn. Verify: `VICTORY_FILL_ASIDE=2` (every
+/// slot made again beside it and compared) and `VICTORY_LIST_VIEWS_KEEP=2`.
+/// 1 MB of descriptors a set.
+pub(crate) fn list_views_own() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| own_of(std::env::var("VICTORY_LIST_VIEWS_OWN").ok().as_deref()))
+}
+
+/// [`list_views_own`] for a value of the switch.
+fn own_of(value: Option<&str>) -> usize {
+    match value.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(1) => 4,
+        Some(n) if n >= 2 => n.min(16),
+        _ => 1,
+    }
+}
+
+/// Which of `sets` serves `recording`: the one that does, else a new one
+/// while there are fewer than `most`, else the least recently used (`used`).
+fn pick_set(sets: &[(u64, u64)], recording: u64, most: usize) -> usize {
+    if let Some(i) = sets.iter().position(|s| s.0 == recording) {
+        return i;
+    }
+    if sets.len() < most.max(1) {
+        return sets.len();
+    }
+    sets.iter().enumerate().min_by_key(|(_, s)| s.1).map_or(0, |(i, _)| i)
+}
+
+/// This thread's set of list views for `recording` ([`pick_set`]); one
+/// turned to it has another `recording`, and its user does what a turn does.
+fn views_for(sets: &mut Vec<ListViews>, recording: u64) -> Option<&mut ListViews> {
+    let most = list_views_own();
+    let at = if most <= 1 {
+        0
+    } else {
+        let seen: Vec<(u64, u64)> = sets.iter().map(|v| (v.recording, v.used)).collect();
+        pick_set(&seen, recording, most)
+    };
+    if at == sets.len() {
+        sets.push(ListViews::new()?);
+    }
+    let stamp = sets.iter().map(|v| v.used).max().unwrap_or(0) + 1;
+    let views = sets.get_mut(at)?;
+    views.used = stamp;
+    Some(views)
+}
+
+/// Since the last call of [`list_view_turns`]: a thread's list views turned
+/// to another recording, their views let go of at it, and the nanoseconds
+/// waited there for the fill jobs of the recording before
+/// (`VICTORY_FILL_ASIDE`).
+static TURNS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`TURNS`], taken (for `crate::list::thin`'s line).
+pub(crate) fn list_view_turns() -> [u64; 3] {
+    TURNS.each_ref().map(|t| t.swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.
 pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
-        let views = views.as_ref().filter(|v| v.recording == recording)?;
+        let views = views.iter().find(|v| v.recording == recording)?;
         views.made.get(&words).filter(|m| m.rec == recording).map(|m| m.view.clone())
     })
 }
@@ -11695,7 +11978,7 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
 /// Notes what is known of the record `words` in `recording`.
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     LIST_VIEWS.with(|views| {
-        if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
+        if let Some(views) = views.borrow_mut().iter_mut().find(|v| v.recording == recording)
             && let Some(made) = views.made.get_mut(&words)
             && made.rec == recording
         {
@@ -11708,6 +11991,32 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+#[cfg(test)]
+mod list_views_own_tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_gives_sets() {
+        assert_eq!(own_of(None), 1);
+        assert_eq!(own_of(Some("0")), 1);
+        assert_eq!(own_of(Some("1")), 4);
+        assert_eq!(own_of(Some("3")), 3);
+        assert_eq!(own_of(Some("99")), 16);
+    }
+
+    /// A recording's own set first; a new set while there is room; else the
+    /// least recently used; one set always the same.
+    #[test]
+    fn a_set_is_picked_by_recording_then_least_used() {
+        assert_eq!(pick_set(&[], 7, 4), 0);
+        assert_eq!(pick_set(&[(5, 1), (7, 2)], 7, 4), 1);
+        assert_eq!(pick_set(&[(5, 1), (7, 2)], 9, 4), 2);
+        assert_eq!(pick_set(&[(5, 3), (7, 2), (8, 4), (6, 5)], 9, 4), 1);
+        assert_eq!(pick_set(&[(5, 3)], 9, 1), 0);
+        assert_eq!(pick_set(&[(5, 3)], 5, 1), 0);
+    }
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@
 //! they point at) to a stream of words; threads of ours run the stream, call
 //! by call and in order, through the list methods there were before, on a list
 //! of ours ([`Recording::back`]) that the title never sees. They begin while
-//! the title still records (every [`CHUNK`] words are handed over), several
+//! the title still records (every [`chunk`] words are handed over), several
 //! lists at a time. A submission goes into the line of submissions
 //! (`crate::queue::behind`) as it was made, by the recordings' names; the
 //! thread that serves the line goes on with it when they are translated.
@@ -37,8 +37,42 @@ use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
-/// Words after which a stream is handed to the translating threads.
+/// Words after which a stream is handed to the translating threads (the
+/// default of [`chunk`]).
 const CHUNK: usize = 1024;
+
+/// Words after which a stream is handed to the translating threads
+/// (`VICTORY_THIN_CHUNK`; [`CHUNK`] when unset; 0: a list is handed over only
+/// at its close, or where the bake's rule needs it, [`Front::bound`]).
+///
+/// Why 0: handed over in pieces, a list is continued by whichever thread
+/// takes its next piece, and a thread turns between open recordings about
+/// twice a list; at each turn its list views (`crate::descriptor::host`
+/// `LIST_VIEWS`, one recording at a time) wait for the fill jobs of the
+/// recording before and are made again (thin-cost C1: 20.8 ms a frame of
+/// waiting at 8 threads). Whole, one thread translates a list from its
+/// reset to its close. Exact: the calls of a list run in the same order on
+/// the same list of ours; when a piece runs was never fixed, and the order
+/// of the submissions is the line's (`crate::queue::behind`), not this.
+pub(crate) fn chunk() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| chunk_of(std::env::var("VICTORY_THIN_CHUNK").ok().as_deref()))
+}
+
+/// [`chunk`] for a value of the switch.
+fn chunk_of(value: Option<&str>) -> usize {
+    match value.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => usize::MAX,
+        Some(n) => n.max(64),
+        None => CHUNK,
+    }
+}
+
+/// The longest stream kept for use again ([`give_back`]): 16 pieces, or with
+/// whole lists ([`chunk`] 0) 1 MiB of words.
+fn kept_most() -> usize {
+    if chunk() == usize::MAX { (1 << 20) / 8 } else { 16 * chunk() }
+}
 
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -89,6 +123,31 @@ fn bakes(pipeline: This) -> bool {
     };
     in_order() > 0 && !pipeline.is_null() && bakes(pipeline)
 }
+
+/// `VICTORY_THIN_ORDER=1` (default off): the translating threads take from
+/// [`READY`] the recording submitted first (the lowest [`Recording::rank`];
+/// recordings not submitted yet after all submitted ones, in the order they
+/// became ready), not the one that became ready first. Why: with the title a
+/// frame ahead, pieces of the next frame's lists, still being recorded,
+/// stood in one queue before lists of this frame already submitted, which
+/// the serving thread of the line waits for (thin-cost C2; the paired
+/// frames). Exact: the order lists are translated in is free (the calls of
+/// one list stay in order on one list of ours; the one rule, the bake's,
+/// [`in_order`], is kept as it is); the line still runs submissions in the
+/// title's order.
+fn by_rank() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_ORDER").is_some_and(|v| v == "1"))
+}
+
+/// The place in `ready` of the one to take next ([`by_rank`]): the lowest
+/// rank, the first of equals.
+fn next_ready(ranks: impl Iterator<Item = u64>) -> Option<usize> {
+    ranks.enumerate().min_by_key(|&(i, rank)| (rank, i)).map(|(i, _)| i)
+}
+
+/// Ranks of submitted recordings ([`by_rank`]).
+static RANKS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether it is asked for.
 pub(crate) fn wanted() -> bool {
@@ -200,7 +259,7 @@ impl Front {
         self.words.extend_from_slice(args);
         if self.here {
             self.run_here();
-        } else if self.words.len() >= CHUNK {
+        } else if self.words.len() >= chunk() {
             self.hand_over();
         }
     }
@@ -226,7 +285,7 @@ impl Front {
         self.words[at] = op | len << 16;
         if self.here {
             self.run_here();
-        } else if self.words.len() >= CHUNK {
+        } else if self.words.len() >= chunk() {
             self.hand_over();
         }
     }
@@ -236,7 +295,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(chunk().min(4 * CHUNK) + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         self.last = None;
         CHUNKS.fetch_add(1, Relaxed);
@@ -244,7 +303,11 @@ impl Front {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
             inner.handed += 1;
-            !std::mem::replace(&mut inner.scheduled, true)
+            let schedule = !std::mem::replace(&mut inner.scheduled, true);
+            if schedule {
+                inner.queued = Some(std::time::Instant::now());
+            }
+            schedule
         };
         if schedule {
             {
@@ -281,6 +344,81 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// call ([`in_order`]) and the microseconds the title waited before them.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Since the last line (always on with the switch): pieces translated,
+/// their wall nanoseconds and the processor cycles of their threads in them;
+/// pieces of a recording translated on another thread than its piece before
+/// ("turns", [`chunk`]); recordings taken out of [`READY`], and the
+/// microseconds they stood in it.
+static PIECES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const P_PIECES: usize = 0;
+const P_WALL_NS: usize = 1;
+const P_CYCLES: usize = 2;
+const P_TURNS: usize = 3;
+const P_DEQUEUED: usize = 4;
+const P_READY_US: usize = 5;
+
+/// The processor cycles this thread has run (`QueryThreadCycleTime`).
+#[cfg(windows)]
+fn thread_cycles() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+    }
+    let mut cycles = 0u64;
+    // SAFETY: this thread's pseudo handle and a place for the count.
+    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+    cycles
+}
+#[cfg(not(windows))]
+fn thread_cycles() -> u64 {
+    0
+}
+
+/// Time stamp counter ticks a second, measured from the first call on (the
+/// unit of [`thread_cycles`] on processors with an invariant counter).
+fn ticks_per_second() -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static FROM: OnceLock<(std::time::Instant, u64)> = OnceLock::new();
+        // SAFETY: reading the time stamp counter.
+        let now = || unsafe { core::arch::x86_64::_rdtsc() };
+        let (at, ticks) = *FROM.get_or_init(|| (std::time::Instant::now(), now()));
+        let secs = at.elapsed().as_secs_f64();
+        if secs > 0.5 { now().saturating_sub(ticks) as f64 / secs } else { 0.0 }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    0.0
+}
+
+/// Calls, calls timed (one in [`OP_SAMPLE`]) and their nanoseconds, by op,
+/// since the last line ([`translate`]).
+const OPS: usize = 64;
+const OP_SAMPLE: u32 = 8;
+static OP_CALLS: [AtomicU64; OPS] = [const { AtomicU64::new(0) }; OPS];
+static OP_TIMED: [AtomicU64; OPS] = [const { AtomicU64::new(0) }; OPS];
+static OP_NS: [AtomicU64; OPS] = [const { AtomicU64::new(0) }; OPS];
+
+fn op_name(op: usize) -> &'static str {
+    const AFTER: [&str; 18] = [
+        "RESET", "CLOSE", "UPLOAD", "BARRIER", "BARRIER_GROUPS", "VIEWPORTS", "SCISSORS", "BLEND_FACTOR", "HEAPS",
+        "COMPUTE_CONSTANTS", "GRAPHICS_CONSTANTS", "INDEX_BUFFER", "VERTEX_BUFFERS", "TARGETS", "CLEAR_RTV",
+        "CLEAR_DSV", "COPY_TEXTURE", "EXTERNAL",
+    ];
+    PLAIN_NAMES.get(op).or_else(|| AFTER.get(op.wrapping_sub(Plain::END as usize))).copied().unwrap_or("?")
+}
+
+/// A small number for this thread (0: none yet), for [`P_TURNS`].
+fn thread_number() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    thread_local! { static ME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+    ME.with(|me| {
+        if me.get() == 0 {
+            me.set(NEXT.fetch_add(1, Relaxed));
+        }
+        me.get()
+    })
+}
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -295,6 +433,9 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// (`VICTORY_THIN_ORDER`) Its place among submitted recordings
+    /// (`u64::MAX`: not submitted yet).
+    rank: AtomicU64,
 }
 
 #[derive(Default)]
@@ -313,6 +454,10 @@ struct Inner {
     translated: u64,
     /// Threads waiting in [`Recording::caught_up`].
     waiters: u32,
+    /// The thread that translated its last piece ([`thread_number`]; 0: none).
+    thread: u64,
+    /// Since when it stands in [`READY`].
+    queued: Option<std::time::Instant>,
     /// Microseconds of translation so far.
     #[cfg(feature = "diagnostics")]
     us: u64,
@@ -326,6 +471,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            rank: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -351,10 +497,15 @@ impl Recording {
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
+                if let Some(queued) = inner.queued.take() {
+                    PIECES[P_DEQUEUED].fetch_add(1, Relaxed);
+                    PIECES[P_READY_US].fetch_add(queued.elapsed().as_micros() as u64, Relaxed);
+                }
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
                     return;
                 };
+                inner.turned();
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
@@ -381,6 +532,7 @@ impl Recording {
     fn translate_one(&self, words: Vec<u64>) {
         let back = {
             let mut inner = held(&self.inner);
+            inner.turned();
             if inner.back == 0 {
                 inner.back = back_list(self.kind) as usize;
             }
@@ -392,6 +544,7 @@ impl Recording {
 
     /// [`translate`] of a stream, counted; whether it closed the list.
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
+        let cycles = thread_cycles();
         let began = std::time::Instant::now();
         let span = crate::timeline::span("translate list chunk");
         #[cfg(not(test))]
@@ -399,7 +552,11 @@ impl Recording {
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
         span.end();
-        let us = began.elapsed().as_micros() as u64;
+        let wall = began.elapsed();
+        PIECES[P_PIECES].fetch_add(1, Relaxed);
+        PIECES[P_WALL_NS].fetch_add(wall.as_nanos() as u64, Relaxed);
+        PIECES[P_CYCLES].fetch_add(thread_cycles().saturating_sub(cycles), Relaxed);
+        let us = wall.as_micros() as u64;
         STATS[0].fetch_add(calls, Relaxed);
         STATS[1].fetch_add(us, Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -443,6 +600,18 @@ impl Recording {
     }
 }
 
+impl Inner {
+    /// A piece of it is translated on this thread: a turn if the piece
+    /// before was translated on another.
+    fn turned(&mut self) {
+        let me = thread_number();
+        if self.thread != 0 && self.thread != me {
+            PIECES[P_TURNS].fetch_add(1, Relaxed);
+        }
+        self.thread = me;
+    }
+}
+
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -461,7 +630,7 @@ impl Drop for Recording {
 fn give_back(streams: Vec<Vec<u64>>) {
     let mut words = held(&WORDS);
     for mut s in streams {
-        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
+        if words.len() < 1024 && s.capacity() <= kept_most() {
             s.clear();
             words.push(s);
         }
@@ -497,7 +666,8 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        match ready.pop_front() {
+                        let at = if by_rank() { next_ready(ready.iter().map(|r| r.rank.load(Relaxed))) } else { Some(0) };
+                        match at.and_then(|at| ready.remove(at)) {
                             Some(r) => break r,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
@@ -527,6 +697,11 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
             front.submitted = true;
+            if by_rank()
+                && let Some(r) = &front.recording
+            {
+                r.rank.store(RANKS.fetch_add(1, Relaxed), Relaxed);
+            }
             front.recording.clone()
         })
         .collect()
@@ -550,6 +725,41 @@ pub(crate) fn line(frames: f64) {
         s[5] / 1000.0,
         in_order(),
         REPEATS.swap(0, Relaxed) as f64 / frames
+    );
+    let p: Vec<f64> = PIECES.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
+    let hz = ticks_per_second();
+    let turns = crate::descriptor::host::list_view_turns();
+    tracing::info!(
+        "THIN pieces per frame (VICTORY_THIN_CHUNK={}): {:.1} pieces, {:.1} ms in translation (wall, summed), {} of it on \
+         a processor; turns: {:.1} pieces of a recording translated on another thread than its piece before, list-view \
+         sets turned to another recording {:.1} (emptied {:.1}, {:.2} ms waiting for the fill jobs of the recording \
+         before); READY wait: {:.1} recordings taken out of the translating threads' queue, {:.2} ms each, {:.1} ms a \
+         frame summed",
+        std::env::var("VICTORY_THIN_CHUNK").unwrap_or_else(|_| "unset".into()),
+        p[P_PIECES] / frames,
+        p[P_WALL_NS] / 1e6 / frames,
+        if hz > 0.0 { format!("{:.1} ms", p[P_CYCLES] / hz * 1e3 / frames) } else { "? ms".into() },
+        p[P_TURNS] / frames,
+        turns[0] as f64 / frames,
+        turns[1] as f64 / frames,
+        turns[2] as f64 / 1e6 / frames,
+        p[P_DEQUEUED] / frames,
+        p[P_READY_US] / 1e3 / p[P_DEQUEUED].max(1.0),
+        p[P_READY_US] / 1e3 / frames,
+    );
+    let mut ops: Vec<(usize, f64, f64)> = (0..OPS)
+        .filter_map(|k| {
+            let calls = OP_CALLS[k].swap(0, Relaxed) as f64;
+            let timed = OP_TIMED[k].swap(0, Relaxed) as f64;
+            let ns = OP_NS[k].swap(0, Relaxed) as f64;
+            (calls > 0.0).then(|| (k, calls / frames, if timed > 0.0 { ns / timed * calls / frames / 1e6 } else { 0.0 }))
+        })
+        .collect();
+    ops.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let listed: Vec<String> = ops.iter().map(|&(k, calls, ms)| format!("{} {calls:.0} {ms:.2} ms", op_name(k))).collect();
+    tracing::info!(
+        "THIN translation by op per frame (calls, ms estimated from one call in {OP_SAMPLE} timed to the next): {}",
+        listed.join(", ")
     );
     #[cfg(feature = "diagnostics")]
     if repeat::on() {
@@ -621,6 +831,8 @@ macro_rules! plain {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
         enum Plain { $($op),* , END }
+        /// Their names, by op.
+        const PLAIN_NAMES: &[&str] = &[$(stringify!($op)),*];
         $(pub(super) extern "system" fn $name(this: This $(, $a: $t)*) {
             front(this).put(Plain::$op as u64, &[$(Word::word($a)),*]);
         })*
@@ -949,8 +1161,22 @@ extern "system" fn copy_texture_region_x(
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    // (Meter) Calls by op, and one in `OP_SAMPLE` timed to the next call.
+    let mut by_op = [0u32; OPS];
+    let mut timed = [0u32; OPS];
+    let mut ns = [0u64; OPS];
+    let mut timing: Option<(usize, std::time::Instant)> = None;
     while i < stream.len() {
+        if let Some((k, began)) = timing.take() {
+            timed[k] += 1;
+            ns[k] += began.elapsed().as_nanos() as u64;
+        }
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let k = (op as usize).min(OPS - 1);
+        by_op[k] += 1;
+        if by_op[k] % OP_SAMPLE == 1 {
+            timing = Some((k, std::time::Instant::now()));
+        }
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
         calls += 1;
@@ -1061,6 +1287,17 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 );
             }
             _ => {}
+        }
+    }
+    if let Some((k, began)) = timing {
+        timed[k] += 1;
+        ns[k] += began.elapsed().as_nanos() as u64;
+    }
+    for k in 0..OPS {
+        if by_op[k] != 0 {
+            OP_CALLS[k].fetch_add(u64::from(by_op[k]), Relaxed);
+            OP_TIMED[k].fetch_add(u64::from(timed[k]), Relaxed);
+            OP_NS[k].fetch_add(ns[k], Relaxed);
         }
     }
     (calls, closed)
@@ -1481,6 +1718,52 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { *at::<[u32; 3]>(&w[1..], 2, 3) }, [7, 8, 9]);
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
+    }
+
+    /// `VICTORY_THIN_CHUNK`: unset as before, 0 whole lists, else at least
+    /// 64 words.
+    /// `VICTORY_THIN_ORDER`: the lowest rank first, the first of equals; not
+    /// submitted (`u64::MAX`) last, in their order.
+    #[test]
+    fn the_first_submitted_is_taken_first() {
+        assert_eq!(next_ready([].into_iter()), None);
+        assert_eq!(next_ready([u64::MAX, 7, 3, u64::MAX].into_iter()), Some(2));
+        assert_eq!(next_ready([u64::MAX, u64::MAX].into_iter()), Some(0));
+        assert_eq!(next_ready([5, 5].into_iter()), Some(0));
+    }
+
+    #[test]
+    fn op_names_are_the_ops() {
+        assert_eq!(op_name(Plain::TOPOLOGY as usize), "TOPOLOGY");
+        assert_eq!(op_name(Plain::EXECUTE_INDIRECT as usize), "EXECUTE_INDIRECT");
+        assert_eq!(op_name(RESET as usize), "RESET");
+        assert_eq!(op_name(EXTERNAL as usize), "EXTERNAL");
+        assert_eq!(op_name(OPS - 1), "?");
+    }
+
+    #[test]
+    fn a_chunk_of_0_is_a_whole_list() {
+        assert_eq!(chunk_of(None), CHUNK);
+        assert_eq!(chunk_of(Some("x")), CHUNK);
+        assert_eq!(chunk_of(Some("0")), usize::MAX);
+        assert_eq!(chunk_of(Some(" 4096 ")), 4096);
+        assert_eq!(chunk_of(Some("10")), 64);
+    }
+
+    /// A turn is a piece translated on another thread than the piece
+    /// before it; the first piece is none.
+    #[test]
+    fn a_turn_is_another_thread() {
+        let mut inner = Inner::default();
+        let before = PIECES[P_TURNS].load(Relaxed);
+        inner.turned();
+        inner.turned();
+        assert_eq!(inner.thread, thread_number());
+        std::thread::scope(|s| {
+            s.spawn(|| inner.turned());
+        });
+        assert!(PIECES[P_TURNS].load(Relaxed) > before);
+        assert_ne!(inner.thread, thread_number());
     }
 
     /// Work of ours written down in a stream is taken out of it once: run

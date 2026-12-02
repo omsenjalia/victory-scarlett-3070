@@ -35,6 +35,8 @@ mod host;
 pub mod readback;
 #[cfg(windows)]
 pub mod chunkmeter;
+pub mod titlewake; // VICTORY_TITLE_WAKE (ghidra-thin 5.A)
+pub mod tokenmeter; // VICTORY_TOKEN_METER (ghidra-thin 5.B)
 #[cfg(windows)]
 pub mod lockhook; // (coder H) F23 engine buffer lock hooks (VICTORY_LOCK_METER)
 mod image_watch;

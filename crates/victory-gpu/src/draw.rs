@@ -569,14 +569,104 @@ fn windows() -> bool {
 /// were declared to write since the pass ([`HostList::batch_written`])
 /// opens a new one. After a shader that stores by address (it may write
 /// anywhere) the batch ends as with 2.
+///
+/// `VICTORY_INDIRECT_BATCH=4` (exact; ported from ProjectLeonida/mandy
+/// 120ffc2a): as 3, but a batch ends at once at a program that can store to
+/// buffers otherwise than through the views its bind declares (by address,
+/// scalar stores, views picked from the heap or at offsets it computes, past
+/// the first view of a range, code not known, the structure builder:
+/// [`stores_declared`]) or whose bind did not go through all its views of
+/// unordered access ([`State::views_untold`]); past every other storing
+/// program it stays open, and a record is clamped anew in a batch behind its
+/// writer if a range declared since the batch's pass touches it. Level 2 got
+/// that wrong there: records clamped before the culling passes wrote them
+/// (the sea's surface missing for a frame). The list's epoch moves when a
+/// batch opens, so the memos of tables and views declare every view again
+/// behind the pass.
 pub(crate) fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
         Ok("0") => 0,
         Ok("2") => 2,
         Ok("3") => 3,
+        Ok("4") => 4,
         _ => 1,
     })
+}
+
+/// Whether all that the shaders of `p` can store to buffers goes through views bound to it,
+/// which a list is told of at every bind (`crate::shadow::Shadow::gpu_writes`): no stage that
+/// stores does so otherwise than through a buffer view
+/// (`crate::pipeline::Translated::stores_past_views`) or picks its views from the heap or a
+/// table by a number it computes, and every store of every stage goes through a table entry or
+/// root view that the bind declares (`crate::pipeline::stores_bound`; no until a thread of its
+/// own has looked). `builder`: the structure builder's.
+///
+/// With [`heap_reads_declared`] a stage that picks views from the heap or a table by a number it
+/// computes is asked like any other: `stores_bound` already says no of every store through a
+/// descriptor it did not find at a fixed place of a table or around a root view (a view picked
+/// at a computed index among them), so what that leaves out of the rule is only a program that
+/// reads through such views.
+fn stores_declared(p: &HostPipeline, builder: bool) -> bool {
+    use victory_shader::emit::{SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_WALK};
+    let heap_reads = heap_reads_declared();
+    !builder
+        && p.stages.iter().all(|stage| {
+            let t = stage.translated();
+            !t.stores
+                || (!(t.stores_past_views
+                    || t.stores_by_address
+                    || t.host.root_srvs.iter().any(|&s| {
+                        s == SLOT_WALK || (!heap_reads && (s == SLOT_STRIDES || s == SLOT_TABLE_STRIDES))
+                    }))
+                    && crate::pipeline::stores_bound(&stage.shader, t))
+        })
+}
+
+/// Whether a stage of `p` that stores picks buffer views from the heap or a table by a number it
+/// computes (for [`BATCH_TOLD`]).
+fn picks_views(p: &HostPipeline) -> bool {
+    use victory_shader::emit::{SLOT_STRIDES, SLOT_TABLE_STRIDES};
+    p.stages.iter().any(|stage| {
+        let t = stage.translated();
+        t.stores && t.host.root_srvs.iter().any(|&s| s == SLOT_STRIDES || s == SLOT_TABLE_STRIDES)
+    })
+}
+
+/// Whether a program that picks buffer views from the heap (or a table) by a number it computes
+/// keeps a batch of indirect records open past it when every store it makes goes through views
+/// its bind declares ([`stores_declared`], `VICTORY_INDIRECT_BATCH=4`):
+/// `VICTORY_BATCH_HEAP_READS=1` (off by default). Off, any such program ends the batch, as before.
+///
+/// Ported from ProjectLeonida/mandy 19d3484d7 and 955e7d9cf (`LEONIDA_BATCH_HEAP_READS`,
+/// NotRexed): there 928 clamp passes a frame became 175 to 186, the card -3.67 +-0.43 ms a frame,
+/// the frame's median -2.11 +-0.69 (RTX 4060 Ti 16 GB). Mandy's rule never had our
+/// `SLOT_TABLE_STRIDES` term, so both picked-view slots are let through here; the walk meter's
+/// root view (`SLOT_WALK`, a store of its own) still ends the batch.
+pub(crate) fn heap_reads_declared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BATCH_HEAP_READS").is_ok_and(|v| v == "1"))
+}
+
+/// What level 4 of [`batches`] did since the last frame-rate line: batches kept open past a
+/// storing program whose stores are all declared, and batches ended by one whose are not.
+/// The third: of those kept open, past programs that pick views by a number they compute
+/// (`VICTORY_BATCH_HEAP_READS=1`).
+pub(crate) static BATCH_TOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the frame-rate line ([`BATCH_TOLD`]).
+pub(crate) fn batch_told_line(frames: f64) {
+    if batches() != 4 {
+        return;
+    }
+    let [kept, ended, picked] = BATCH_TOLD.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+    let said = crate::pipeline::BOUND_SAID.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "indirect batches per frame (VICTORY_INDIRECT_BATCH=4): kept open past {kept:.1} storing programs with declared stores ({picked:.1} picking views, VICTORY_BATCH_HEAP_READS), \
+         ended by {ended:.1} with undeclared ones; shaders looked at since: {} store through bound views alone, {} not",
+        said[0],
+        said[1]
+    );
 }
 
 /// Whether a full wait (a title barrier on buffers, a pipeline sync or
@@ -720,6 +810,11 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// The last bind left a view of unordered access of a storing stage
+    /// that its tables were not gone through for: what the stage writes
+    /// there was declared nowhere (`VICTORY_INDIRECT_BATCH=4`,
+    /// [`State::stores_told`]).
+    views_untold: bool,
     /// Nothing that writes through shaders, copies or clears was recorded
     /// in this host list since its last full wait ([`quiet_waits`]).
     quiet: bool,
@@ -757,6 +852,14 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    /// (`VICTORY_DYNAMIC_RUNS`) The run of dynamic slots this list's tables
+    /// take theirs from: title heap, host heap id, the next slot, the end;
+    /// and the size of the next run taken.
+    run: Option<(usize, u64, u32, u32)>,
+    run_size: u32,
+    /// (`VICTORY_DYNAMIC_RUNS=verify`) What is left of a run that would
+    /// have been taken.
+    run_left: u32,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -1205,6 +1308,125 @@ pub(crate) fn cut_tables_line(frames: f64) {
 }
 
 
+/// `VICTORY_DYNAMIC_RUNS=1` (default off; `verify`): a list takes dynamic
+/// descriptor slots for its new tables from `HostHeap::dynamic` in runs (64
+/// slots, doubling up to [`RUN_MOST`] a list) and gives its tables
+/// consecutive slots of its run, instead of taking the heap's one lock for
+/// every table (21,400 tables a frame from all list threads; thin-cost C5:
+/// 1.7 -> 3.3 -> 6.0 ms "searching" with 0 / 8 / 12 list threads). A table
+/// larger than a run is taken alone, as before. Each table's slots are still
+/// given back on their own (the allocator frees any part of what it gave);
+/// what is left of a run goes back with the list's tables, or when the list
+/// takes another run. Exact: which dynamic slots a table has is ours alone.
+/// `verify`: slots taken as before, and the lock takes a run would have
+/// saved counted.
+pub(crate) fn dynamic_runs() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_DYNAMIC_RUNS").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2" | "verify") => 2,
+        _ => 0,
+    })
+}
+
+/// The largest run of dynamic slots a list takes at once.
+const RUN_MOST: u32 = 512;
+/// The first.
+const RUN_LEAST: u32 = 64;
+
+/// Since the last line: tables given slots of a run (or that would have
+/// been, `verify`), runs taken, slots of runs given back unused.
+static RUNS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// What a run gives a table of `n` slots: `Some(first)` from the run
+/// `(next, end)`, which moves on; `None`: the run has no room for it.
+fn from_run(run: &mut (u32, u32), n: u32) -> Option<u32> {
+    let first = run.0;
+    (n <= run.1.saturating_sub(first)).then(|| {
+        run.0 = first + n;
+        first
+    })
+}
+
+/// The size of the next run after one of `size`.
+fn next_run(size: u32) -> u32 {
+    (size * 2).clamp(RUN_LEAST, RUN_MOST)
+}
+
+impl State {
+    /// `n` dynamic slots of `host` for a table of the title's `heap`
+    /// ([`dynamic_runs`]).
+    fn dynamic_slots(&mut self, heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
+        let mode = dynamic_runs();
+        if mode == 0 || n == 0 || n > RUN_MOST / 2 {
+            return host.dynamic(n);
+        }
+        if mode == 2 {
+            if n <= self.run_left {
+                self.run_left -= n;
+                RUNS[0].fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.run_size = next_run(self.run_size).max(n);
+                self.run_left = self.run_size - n;
+                RUNS[1].fetch_add(1, Ordering::Relaxed);
+            }
+            return host.dynamic(n);
+        }
+        let title = std::ptr::from_ref(heap) as usize;
+        if let Some((h, id, next, end)) = self.run.as_mut()
+            && *h == title
+            && *id == host.id()
+        {
+            let mut run = (*next, *end);
+            if let Some(first) = from_run(&mut run, n) {
+                *next = run.0;
+                RUNS[0].fetch_add(1, Ordering::Relaxed);
+                return Some(first);
+            }
+        }
+        self.run_back();
+        let size = next_run(self.run_size).max(n);
+        let Some(first) = host.dynamic(size) else {
+            // No run's room: the table alone, as before.
+            return host.dynamic(n);
+        };
+        self.run_size = size;
+        self.run = Some((title, host.id(), first + n, first + size));
+        RUNS[1].fetch_add(1, Ordering::Relaxed);
+        Some(first)
+    }
+
+    /// What is left of the run goes back.
+    fn run_back(&mut self) {
+        if let Some((heap, id, next, end)) = self.run.take()
+            && end > next
+        {
+            RUNS[2].fetch_add(u64::from(end - next), Ordering::Relaxed);
+            crate::descriptor::release_dynamic(heap, id, next, end - next, false);
+        }
+        self.run_size = 0;
+        self.run_left = 0;
+    }
+}
+
+/// For the frame lines.
+pub(crate) fn dynamic_runs_line(frames: f64) {
+    if dynamic_runs() == 0 {
+        return;
+    }
+    let f = frames.max(1.0);
+    let c: [f64; 3] = std::array::from_fn(|i| RUNS[i].swap(0, Ordering::Relaxed) as f64 / f);
+    tracing::info!(
+        "dynamic slots in runs per frame (VICTORY_DYNAMIC_RUNS={}): {:.0} tables given slots of a run{}, {:.0} runs taken; \
+         {:.0} slots of runs given back unused",
+        if dynamic_runs() == 2 { "verify" } else { "1" },
+        c[0],
+        if dynamic_runs() == 2 { " (would have been: slots taken as before)" } else { " without the heap's lock" },
+        c[1],
+        c[2],
+    );
+}
+
 /// For the frame lines.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn tables_line(frames: f64) {
@@ -1554,6 +1776,7 @@ fn mix(h: &mut u64, x: u64) {
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.run_back();
         crate::descriptor::release_dynamic_batch(&self.dynamic, true);
         for &(heap, id, first) in &self.shared {
             SharedTables::let_go(heap, id, first, true);
@@ -1562,6 +1785,11 @@ impl Drop for State {
 }
 
 impl State {
+    /// The title's view heap bound now (0: none). (fxceless/blackbebecomp
+    /// 52c867c, for `crate::list::external_view_heap`.)
+    pub(crate) fn title_view_heap(&self) -> usize {
+        self.heaps[0]
+    }
     /// Gives back only dynamic slots once this detached list's host fence
     /// has completed. Leave backing state to the original cleanup point.
     pub(crate) fn release_landed_slots(&mut self) {
@@ -1571,6 +1799,7 @@ impl State {
     }
 
     fn release_dynamic_slots(&mut self) {
+        self.run_back();
         for (heap, id, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, id, first, n, true);
         }
@@ -1584,6 +1813,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self, retire_resources: bool) {
+        self.run_back();
         if self.tables_gone && self.dynamic.is_empty() && self.shared.is_empty() {
             return;
         }
@@ -2087,6 +2317,17 @@ impl<T> Default for HeapRanges<T> {
     }
 }
 
+mod heap_sweep;
+
+/// Whether the heap pass keeps each copy's span as slots change
+/// (`VICTORY_INDEX_HEAP_SPANS=1`, off by default; read once) instead of making
+/// them from every slot's range at every pass (`heap_sweep`). The same spans.
+/// Ported from ProjectLeonida/mandy d367675c.
+fn index_heap_spans() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDEX_HEAP_SPANS").is_some_and(|v| v == "1"))
+}
+
 /// Descriptor-derived references belong to the heap that produced them.
 #[derive(Default)]
 pub(crate) struct BufferSweep {
@@ -2095,6 +2336,8 @@ pub(crate) struct BufferSweep {
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
     last_spans: usize,
+    /// (`VICTORY_INDEX_HEAP_SPANS`) `ranges`' spans per copy, kept as slots change.
+    indexed: Option<heap_sweep::IndexedSweep<crate::shadow::Shadow>>,
 }
 
 impl<T> HeapRanges<T> {
@@ -2847,16 +3090,30 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
+    let BufferSweep { passes, ranges, unwatched, last_spans, indexed } = &mut *kept;
+    // (`VICTORY_INDEX_HEAP_SPANS`) Made with what the slots hold so far.
+    if index_heap_spans() && indexed.is_none() {
+        let mut sweep = heap_sweep::IndexedSweep::new(HEAP_ROUND as usize);
+        for (slot, (copy, from, to)) in &ranges.dense {
+            sweep.set(*slot, Some((copy.clone(), *from, *to)));
+        }
+        *indexed = Some(sweep);
+    }
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let mut slots = if all {
         ranges.clear();
+        if let Some(sweep) = indexed.as_mut() {
+            sweep.clear();
+        }
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
         ranges.forget_part(part, parts);
+        if let Some(sweep) = indexed.as_mut() {
+            sweep.forget_part(part);
+        }
         let mut slots = host.buffer_slots_of(part, parts);
         slots.extend(changed);
         slots
@@ -2975,6 +3232,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
             range
         });
+        if let Some(sweep) = indexed.as_mut() {
+            sweep.set(index, range.clone());
+        }
         ranges.set(index, range);
     }
     if crate::picked::on() {
@@ -2982,20 +3242,27 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
-    // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
-        std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
-    let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
-    }
+    // Per host copy, the span its picked views cover (kept as slots
+    // change with `VICTORY_INDEX_HEAP_SPANS`, else made from every slot's).
+    let (spans, views): (Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>, u32) = if let Some(sweep) = indexed.as_mut() {
+        sweep.finish();
+        (sweep.values().cloned().collect(), sweep.views())
+    } else {
+        let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
+            std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
+        let mut views = 0u32;
+        for (shadow, from, to) in ranges.ranges() {
+            views += 1;
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
+            span.1 = span.1.min(*from);
+            span.2 = span.2.max(*to);
+        }
+        (spans.into_values().collect(), views)
+    };
     let copies = spans.len();
     *last_spans = copies;
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
+    let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -3010,7 +3277,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut found = Vec::with_capacity(spans.len());
     if every > 1 {
         let mut next_unwatched = std::collections::HashMap::with_capacity(unwatched.len());
-        for (_, (shadow, from, to)) in spans {
+        for (shadow, from, to) in spans {
             if shadow.unwatched() {
                 let id = shadow.id();
                 if let Some(&(last, low, high)) = unwatched.get(&id)
@@ -3029,7 +3296,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if !unwatched.is_empty() {
             unwatched.clear();
         }
-        for (_, (shadow, from, to)) in spans {
+        for (shadow, from, to) in spans {
             let end = to.min(from + shadow.left(from));
             found.push((shadow, from, end));
         }
@@ -4262,6 +4529,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("bind.heaps_root_pso", &mut mark);
+        self.views_untold = false;
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -4678,10 +4946,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = table_slots(key.0, host, 1) else {
                     return false;
                 };
                 self.dynamic.push((key.0, host.id(), index, 1));
@@ -4757,10 +5022,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = table_slots(key.0, host, 1) else {
                     return false;
                 };
                 self.dynamic.push((key.0, host.id(), index, 1));
@@ -6582,7 +6844,9 @@ impl State {
             let access = self.barstat_access(p, true);
             self.bar.dispatch(access, false);
         }
-        self.buffers_written();
+        if !self.stores_told(p) {
+            self.buffers_written();
+        }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on(role)
@@ -7638,17 +7902,21 @@ impl State {
         true
     }
 
-    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
+    /// (False if the entry's view was not gone through: no table, heap or
+    /// view of it.)
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) -> bool {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return;
+            return false;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
         let memo = self.entry_begin(list, handle, u.kind);
         if matches!(memo, EntryMemo::Skip) {
-            return;
+            return true;
         }
         let view = self.table_entry_whole(list, u, handle);
+        let went = view.is_some();
         self.entry_end(list, memo, view.as_ref());
+        went
     }
 
     fn table_entry_whole(&mut self, list: &HostList, u: &UsedResource, handle: u64) -> Option<crate::descriptor::View> {
@@ -7748,7 +8016,10 @@ impl State {
             if !selected_slot(&fresh, group.slot) {
                 #[cfg(feature = "diagnostics")]
                 TableSplit::count(1);
-                self.table_entry(list, &group.entries[e], compute);
+                let u = &group.entries[e];
+                if !self.table_entry(list, u, compute) && u.kind == ResourceType::Uav && STORES.get() {
+                    self.views_untold = true;
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -7763,17 +8034,24 @@ impl State {
             if !selected_slot(&fresh, slot) {
                 continue;
             }
+            // (`views_untold`: a storing stage's views of unordered access
+            // not gone through.)
+            let untold = group.has_uav && STORES.get();
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                self.views_untold |= untold;
                 continue;
             };
             let entries = &group.entries;
             let Some(heap) = self.heap_of(table) else {
+                self.views_untold |= untold;
                 continue;
             };
             if heap.samplers() || (table - heap.start) % 32 != 0 {
+                self.views_untold |= untold;
                 continue;
             }
             let Some(host) = heap.host() else {
+                self.views_untold |= untold;
                 continue;
             };
             let mut selected: Few<u32, 16> = Few::default();
@@ -7797,6 +8075,7 @@ impl State {
                 || last.and_then(|handle| heap.index(handle)).is_none()
             {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
+                self.views_untold |= untold;
                 continue;
             }
             // The table and what its entries hold (record words).
@@ -7923,6 +8202,8 @@ impl State {
                     let view = crate::descriptor::view(handle);
                     if let Some(view) = &view {
                         self.readable_once(list, u.kind, view, handle);
+                    } else if u.kind == ResourceType::Uav && STORES.get() {
+                        self.views_untold = true;
                     }
                     self.entry_end(list, memo, view.as_ref());
                 }
@@ -7954,10 +8235,7 @@ impl State {
                 }
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| unparked_room(heap_key.0, host, n)).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
-            }) else {
+            let Some(first) = self.dynamic_slots(heap, host, n).or_else(|| table_slots(heap_key.0, host, n)) else {
                 // No room, but another list made a table of the same
                 // records this frame at another table: the draw reads that
                 // run, and this table's title slots are marked a table's as
@@ -7977,6 +8255,8 @@ impl State {
                         let handle = table + u64::from(u.table_offset_dwords) * 4;
                         if let Some(view) = crate::descriptor::view(handle) {
                             readable(list, u.kind, &view, handle);
+                        } else if u.kind == ResourceType::Uav && STORES.get() {
+                            self.views_untold = true;
                         }
                     }
                     for &k in selected.iter() {
@@ -8235,9 +8515,16 @@ impl State {
                         // readable earlier in the list, nothing changed since.
                         let handle = table + u64::from(k) * 32;
                         let memo = if table_memo_slots() { self.entry_begin(list, handle, kind) } else { EntryMemo::Off };
-                        if !matches!(memo, EntryMemo::Skip)
-                            && let Some(view) = crate::descriptor::host::listed_view(recording, words)
-                        {
+                        let view = if matches!(memo, EntryMemo::Skip) {
+                            None
+                        } else {
+                            let view = crate::descriptor::host::listed_view(recording, words);
+                            if view.is_none() && kind == ResourceType::Uav && STORES.get() {
+                                self.views_untold = true;
+                            }
+                            view
+                        };
+                        if let Some(view) = view {
                             let _ = crate::residency::take_staging_deferred();
                             let tested = TESTED_DEPTH.get();
                             TESTED_DEPTH.set((tested.0, false));
@@ -8782,6 +9069,34 @@ impl State {
         }
     }
 
+    /// With `VICTORY_INDIRECT_BATCH=4`: a dispatch or draw of `p` was recorded whose shaders
+    /// can store to buffers. Whether the open batch stays open past it (true: the caller does
+    /// nothing more): only if all it can store goes through views the list was told of when it
+    /// was bound ([`stores_declared`]), and the bind went through all of them
+    /// ([`State::views_untold`]); what it may have written is then known by address when a
+    /// record is asked for. Else the batch ends here.
+    fn stores_told(&mut self, p: &HostPipeline) -> bool {
+        if batches() != 4 {
+            return false;
+        }
+        self.quiet = false;
+        if !self.views_untold && stores_declared(p, crate::pipeline::is_builder(self.pipeline as This)) {
+            if let Some(batch) = &mut self.batch {
+                batch.wrote = true;
+                BATCH_TOLD[0].fetch_add(1, Ordering::Relaxed);
+                if heap_reads_declared() && picks_views(p) {
+                    BATCH_TOLD[2].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        } else {
+            if self.batch.is_some() {
+                BATCH_TOLD[1].fetch_add(1, Ordering::Relaxed);
+            }
+            self.batch = None;
+        }
+        true
+    }
+
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
@@ -8884,7 +9199,11 @@ impl State {
             self.bar.other_work();
         }
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.batch = None;
+            // (With 4 a known pipeline's stores are told apart by address, if they are all
+            // declared.)
+            if !p.is_some_and(|p| self.stores_told(p)) {
+                self.batch = None;
+            }
         }
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().writes)) {
             self.quiet = false;
@@ -8926,7 +9245,7 @@ impl State {
     pub(crate) fn synced(&mut self) {
         self.targets_synced = false;
         self.last_depth_state = 0;
-        if self.batch.as_ref().is_some_and(|b| b.wrote && (batches() != 3 || b.anywhere)) {
+        if self.batch.as_ref().is_some_and(|b| b.wrote && (!matches!(batches(), 3 | 4) || b.anywhere)) {
             self.batch = None;
         }
     }
@@ -8954,7 +9273,7 @@ impl State {
         if kind != DISPATCH {
             self.synced();
         }
-        if batches() == 3 && self.batch.is_some() && list.batch_written(arguments, len) {
+        if matches!(batches(), 3 | 4) && self.batch.is_some() && list.batch_written(arguments, len) {
             self.batch = None;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::BatchArgsWritten, 1);
@@ -8979,8 +9298,13 @@ impl State {
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, anywhere: false });
-        if batches() == 3 {
+        if matches!(batches(), 3 | 4) {
             list.batch_opened();
+        }
+        // (4) What memos of this list's tables and views took as declared was
+        // declared before the pass: every view is declared again behind it.
+        if batches() == 4 {
+            list.changed_something();
         }
         Some((scratch, at, SLOT, true))
     }
@@ -9406,7 +9730,9 @@ impl State {
                 });
                 self.bar.dispatch(access, true);
             }
-            self.buffers_written();
+            if !self.stores_told(p) {
+                self.buffers_written();
+            }
             // (`VICTORY_REFLECT_FIX`) The reflections' resolve may come as an indirect dispatch:
             // the hold follows it here too (the stand-in's other roles keep to direct ones).
             if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -10014,6 +10340,94 @@ fn park_tables() -> bool {
 fn same_tables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_SAME_TABLES"))
+}
+
+/// What a list held for its descriptor tables ([`State::tables_taken`]):
+/// dropping it gives the dynamic slots back, lets go of the shared tables
+/// and of the host copies its root views' slots showed. Ported from
+/// ProjectLeonida/mandy (4ad46cfc, after aki-gta6/aki-runtime d9d1341).
+pub(crate) struct TablesHeld {
+    dynamic: Vec<(usize, u64, u32, u32)>,
+    shared: Vec<(usize, u64, u32)>,
+    _root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    _root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+}
+
+impl Drop for TablesHeld {
+    fn drop(&mut self) {
+        crate::descriptor::release_dynamic_batch(&self.dynamic, true);
+        for (heap, id, first) in self.shared.drain(..) {
+            SharedTables::let_go(heap, id, first, true);
+        }
+    }
+}
+
+impl State {
+    /// As [`State::tables_done`] (with resources retired), with what may
+    /// take locks or drop host copies handed to the caller instead of let go
+    /// of here: one that holds a lock takes it under the lock and drops it
+    /// after (`crate::host::release_finished_tables`). `None` if the list
+    /// holds nothing.
+    pub(crate) fn tables_taken(&mut self) -> Option<TablesHeld> {
+        if self.tables_gone && self.dynamic.is_empty() && self.shared.is_empty() {
+            return None;
+        }
+        let held = TablesHeld {
+            dynamic: std::mem::take(&mut self.dynamic),
+            shared: std::mem::take(&mut self.shared),
+            _root_srv_slots: std::mem::take(&mut self.root_srv_slots),
+            _root_uav_slots: std::mem::take(&mut self.root_uav_slots),
+        };
+        self.tables_done(true);
+        Some(held)
+    }
+}
+
+/// Dynamic slots for a table a draw cannot run without: the ring, then the
+/// tables parked in title heap `heap` ([`unparked_room`]); with
+/// `VICTORY_TABLES_EARLY=1` then the slots of flights the card has run
+/// (`crate::host::release_finished_tables`, no wait); and only then the
+/// flights in the air are waited for (`VICTORY_SLOT_SETTLE`, on; `0`: the
+/// table is refused instead).
+fn table_slots(heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
+    if let Some(first) = host.dynamic(n).or_else(|| unparked_room(heap, host, n)) {
+        return Some(first);
+    }
+    if crate::host::release_finished_tables()
+        && let Some(first) = host.dynamic(n)
+    {
+        crate::host::table_helped(false);
+        return Some(first);
+    }
+    if !crate::host::slot_settle() {
+        return None;
+    }
+    if crate::host::tables_early() {
+        crate::host::table_helped(true);
+    }
+    crate::host::settle_for_fence();
+    host.dynamic(n)
+}
+
+/// A list's tables given back while its slots are held elsewhere leave it
+/// holding nothing, and a second give-back finds nothing.
+#[cfg(test)]
+mod tables_taken_tests {
+    #[test]
+    fn taken_tables_leave_the_list_empty() {
+        let mut state = super::State::default();
+        // Nothing held at first.
+        state.tables_gone = true;
+        assert!(state.tables_taken().is_none());
+        // A slot run of a heap that is not there: giving it back is a no-op.
+        state.tables_gone = false;
+        state.dynamic.push((0, u64::MAX, 7, 3));
+        let held = state.tables_taken().expect("held");
+        assert!(state.dynamic.is_empty() && state.tables_gone);
+        assert_eq!(held.dynamic, [(0, u64::MAX, 7, 3)]);
+        drop(held);
+        assert!(state.tables_taken().is_none());
+    }
 }
 
 /// `n` dynamic slots of `host` once the tables parked in the title heap at
@@ -10736,6 +11150,29 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
         Some(budget) if budget >= 20 * GIB => 384 * MIB,
         Some(budget) if budget > 12 * GIB => 256 * MIB,
         _ => 192 * MIB,
+    }
+}
+
+#[cfg(test)]
+mod dynamic_runs_tests {
+    use super::*;
+
+    #[test]
+    fn a_run_gives_consecutive_slots_while_it_has_room() {
+        let mut run = (100, 164);
+        assert_eq!(from_run(&mut run, 10), Some(100));
+        assert_eq!(from_run(&mut run, 50), Some(110));
+        assert_eq!(from_run(&mut run, 5), None);
+        assert_eq!(from_run(&mut run, 4), Some(160));
+        assert_eq!(run, (164, 164));
+        assert_eq!(from_run(&mut run, 1), None);
+    }
+
+    #[test]
+    fn runs_double_up_to_the_most() {
+        assert_eq!(next_run(0), RUN_LEAST);
+        assert_eq!(next_run(64), 128);
+        assert_eq!(next_run(512), RUN_MOST);
     }
 }
 

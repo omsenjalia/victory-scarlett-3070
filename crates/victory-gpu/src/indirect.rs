@@ -314,7 +314,7 @@ fn widest(wide_card: bool) -> u32 {
 }
 
 /// The vendor of `device`'s card (PCI id), if the system tells.
-fn vendor(device: &ID3D12Device) -> Option<u32> {
+pub(crate) fn vendor(device: &ID3D12Device) -> Option<u32> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
@@ -345,10 +345,25 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// Whether the batched clamp ([`batch`]) reads its count, job and budget at once, and a pass of
+/// one group after a full wait whose records all fit charges the budget with one atomic it does
+/// not wait for (`VICTORY_BATCH_CHARGE_ONCE=1`; off by default). What it writes and charges is
+/// the same. Ported from ProjectLeonida/mandy 19d3484d7 (NotRexed): about 930 passes a frame
+/// there stood behind four trips to memory each. Read once: the pipeline is made once.
+fn charge_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BATCH_CHARGE_ONCE").is_ok_and(|v| v == "1"))
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(wide_card(device)), rest());
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define CHARGE_ONCE {}\n{source}",
+        widest(wide_card(device)),
+        rest(),
+        u32::from(charge_once())
+    );
     // The system's compiler, else DXC (`crate::hlsl`): Wine's builtin
     // d3dcompiler_47 refuses this shader's raw buffer loads, and without it
     // every indirect draw and dispatch is dropped (kc/nvidia).
@@ -701,7 +716,11 @@ pub(crate) fn open_batch(
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs, wait);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
-    Some((unsafe { batch::Table::new(at, base, ids) }, dst))
+    let mut table = unsafe { batch::Table::new(at, base, ids) };
+    if wait {
+        table.waited();
+    }
+    Some((table, dst))
 }
 
 /// The batched clamp's root signature and pipeline on `device`, for the
@@ -3419,7 +3438,11 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
-        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
+        // As built, and with `VICTORY_BATCH_CHARGE_ONCE=1` (`CHARGE_ONCE` on, the table told
+        // the pass waited): the same records and the same charge.
+        for once in [false, true] {
+        let source = if once { batch::SOURCE.replace("(CHARGE_ONCE)", "(true)").replace("(!CHARGE_ONCE)", "(false)").replace("(CHARGE_ONCE &&", "(true &&") } else { batch::SOURCE.to_string() };
+        let pass = make_from(&warp.device, &source).expect("the batched clamp must compile on WARP");
         const BUDGET: u32 = 1 << 27;
         // 2^26 vertices each, as much as a draw is let run: two fill it.
         for (times, records, filled) in [(1u32, 3u64, 2usize), (2, 1, 1), (1, 1, 1), (3, 1, 0)] {
@@ -3438,6 +3461,9 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 }
                 batch::Table::new(table_ptr, 0, [1, 0, 0, 0])
             };
+            if once {
+                table.waited();
+            }
             for _ in 0..times {
                 for r in 0..records {
                     assert_eq!(table.place(1, r * 16, 0), Some(r * u64::from(batch::SLOT)));
@@ -3474,7 +3500,8 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                     at
                 }
             });
-            assert_eq!(spent, expected, "{times} times {records}");
+            assert_eq!(spent, expected, "{times} times {records}, once {once}");
+        }
         }
     }
 

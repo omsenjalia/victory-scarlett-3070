@@ -160,6 +160,20 @@ impl CardCpu {
         Some((Self::Shared(buffer), data))
     }
 
+    /// (`VICTORY_WINDOWS_SPARSE`) Process memory for a CPU's side the card never reads (the
+    /// sends go through the submission's own memory): fresh pages, zero, that take RAM only
+    /// once written.
+    fn private(size: u64) -> Option<(Self, *mut u8)> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // SAFETY: fresh, zero-filled process pages owned until this mirror drops.
+        let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        if data.is_null() {
+            return None;
+        }
+        PRIVATE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
+        Some((Self::Private { address: data as usize, size }, data.cast()))
+    }
+
     fn shared(&self) -> Option<&ID3D12Resource> {
         match self { Self::Shared(buffer) => Some(buffer), Self::Private { .. } => None }
     }
@@ -234,6 +248,15 @@ struct Card {
     /// Whether this is [`by_address`]'s copy of an arena, and where its card side lies: the bytes
     /// of those on the card are [`ARENA_CARD_BYTES`], not the windows' [`WINDOW_CARD_BYTES`].
     arena: Arena,
+    /// (`VICTORY_WINDOWS_SPARSE`, blackbebecomp 52c867c) Of a window whose card side has no
+    /// memory of its own (`crate::sparse`): the tiles it has been given.
+    sparse: Option<crate::sparse::Tiles>,
+    /// (`VICTORY_WINDOWS_DIRECT`) Whether refreshes noted ranges without writing the CPU's
+    /// side ([`Shadow::direct`]): its bytes are not the card side's there.
+    gone: std::sync::atomic::AtomicBool,
+    /// (`VICTORY_WINDOWS_DIRECT`) Whether what shaders write is compared with the CPU's side:
+    /// from the first such declaration on, refreshes write it ([`Shadow::twin_kept_from_here`]).
+    twin_kept: std::sync::atomic::AtomicBool,
 }
 
 /// What a [`Card`] is of the ray-tracing arenas of title memory by address.
@@ -977,6 +1000,9 @@ fn card_late_windows() {
             me: std::sync::OnceLock::new(),
             size: len,
             arena: Arena::No,
+            sparse: None,
+            gone: Default::default(),
+            twin_kept: Default::default(),
         });
         for (to, from) in [
             (&shadow.used, &old.used),
@@ -1783,7 +1809,34 @@ impl Flights {
 /// later flight at this moment, and a store there, even of the value just
 /// read, could undo that write. (The merge of a waited-for submission
 /// stores every byte of a differing stretch back into the copy.)
+/// Whether the copy-back's byte merges and compares run 32 bytes at a time with AVX2
+/// (`VICTORY_AVX2_COMPARE=1` and a processor with AVX2; read once): [`merge_piece`],
+/// [`back_piece`], [`changed_runs`] and the descriptor records' compare
+/// (`crate::descriptor::host`). The same bytes and runs as the plain loops (tests compare them).
+/// Ported from ProjectLeonida/mandy 04d40581, 08a1cc4a.
+pub(crate) fn avx2_compare() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_AVX2_COMPARE").is_some_and(|v| v == "1") && std::arch::is_x86_feature_detected!("avx2"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_compare() {
+        let n = now.len().min(held.len()).min(title.len());
+        if n >= 32 {
+            // SAFETY: the processor has AVX2 and all three slices cover `n` bytes.
+            return unsafe { merge_piece_avx2(now, held, title, n) };
+        }
+    }
+    merge_piece_scalar(now, held, title)
+}
+
+fn merge_piece_scalar(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
     let mut differs = 0u8;
     for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
         let wrote = if *n != *h { 0xffu8 } else { 0 };
@@ -1793,6 +1846,42 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
         *h = (*h & !wrote) | (*n & wrote);
     }
     differs != 0
+}
+
+/// [`merge_piece`] with 32-byte AVX2 compares: a 32-byte block where `now == held` is left as
+/// it is (neither `held` nor `title` is written).
+///
+/// # Safety
+/// AVX2, and `now`, `held`, `title` each hold at least `len` bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn merge_piece_avx2(now: &[u8], held: &mut [u8], title: &mut [u8], len: usize) -> bool {
+    use std::arch::x86_64::*;
+    let mut differs = false;
+    let mut i = 0;
+    let np = now.as_ptr();
+    let hp = held.as_mut_ptr();
+    let tp = title.as_mut_ptr();
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len`, all pointers valid for `len` bytes.
+        unsafe {
+            let vn = _mm256_loadu_si256(np.add(i).cast());
+            let vh = _mm256_loadu_si256(hp.add(i).cast());
+            let eq = _mm256_cmpeq_epi8(vn, vh);
+            if _mm256_movemask_epi8(eq) != -1i32 {
+                _mm256_storeu_si256(hp.add(i).cast(), vn);
+                let vt = _mm256_loadu_si256(tp.add(i).cast());
+                let merged = _mm256_blendv_epi8(vn, vt, eq);
+                let xor = _mm256_xor_si256(merged, vt);
+                if _mm256_testz_si256(xor, xor) == 0 {
+                    _mm256_storeu_si256(tp.add(i).cast(), merged);
+                    differs = true;
+                }
+            }
+        }
+        i += 32;
+    }
+    merge_piece_scalar(&now[i..len], &mut held[i..len], &mut title[i..len]) | differs
 }
 
 /// `[from, to)` without the ranges of `skip`, in order.
@@ -3575,6 +3664,90 @@ mod wide_tests {
 /// those are to be written, so a title write that lands between the read
 /// and the write elsewhere in the stretch stays (upstream VIctory #2009).
 /// `mask` is scratch.
+/// Appends the runs of differing bytes the bitmask `diff` marks from `base` on, joined to a
+/// run in `runs` that ends right there.
+#[inline]
+fn push_diff_mask(runs: &mut Vec<(usize, usize)>, base: usize, mut diff: u64) {
+    while diff != 0 {
+        let first = diff.trailing_zeros() as usize;
+        let count = (diff >> first).trailing_ones() as usize;
+        let at = base + first;
+        match runs.last_mut() {
+            Some((a, len)) if *a + *len == at => *len += count,
+            _ => runs.push((at, count)),
+        }
+        if first + count >= 64 {
+            break;
+        }
+        diff &= u64::MAX << (first + count);
+    }
+}
+
+/// [`back_piece`]'s merge, 32 bytes at a time with AVX2.
+///
+/// # Safety
+/// AVX2; `host` and `old` hold at least `title.len()` bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn back_piece_avx2(host: &mut [u8], old: &[u8], title: &mut [u8], runs: &mut Vec<(usize, usize)>) {
+    use std::arch::x86_64::*;
+    let n = title.len();
+    let hp = host.as_mut_ptr();
+    let op = old.as_ptr();
+    let tp = title.as_mut_ptr();
+    let mut i = 0;
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n`, all three buffers cover `n` bytes.
+        unsafe {
+            let vh = _mm256_loadu_si256(hp.add(i).cast());
+            let vo = _mm256_loadu_si256(op.add(i).cast());
+            let vt = _mm256_loadu_si256(tp.add(i).cast());
+            let gpu = _mm256_andnot_si256(_mm256_cmpeq_epi8(vh, vo), _mm256_cmpeq_epi8(vt, vo));
+            let merged = _mm256_blendv_epi8(vt, vh, gpu);
+            let xor_h = _mm256_xor_si256(merged, vh);
+            if _mm256_testz_si256(xor_h, xor_h) == 0 {
+                _mm256_storeu_si256(hp.add(i).cast(), merged);
+            }
+            let diff_t = (!_mm256_movemask_epi8(_mm256_cmpeq_epi8(merged, vt))) as u32;
+            if diff_t != 0 {
+                _mm256_storeu_si256(tp.add(i).cast(), merged);
+                push_diff_mask(runs, i, u64::from(diff_t));
+            }
+        }
+        i += 32;
+    }
+    if i < n {
+        back_piece_scalar(&mut host[i..n], &old[i..n], &mut title[i..n], runs, i);
+    }
+}
+
+/// [`back_piece`]'s merge, byte by byte, its runs from `base` on joined to `runs`.
+fn back_piece_scalar(host: &mut [u8], old: &[u8], title: &mut [u8], runs: &mut Vec<(usize, usize)>, base: usize) {
+    let mut push = |start: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n == start => *n += len,
+        _ => runs.push((start, len)),
+    };
+    let mut run_start = None;
+    for (i, ((t, h), o)) in title.iter_mut().zip(host.iter_mut()).zip(old).enumerate() {
+        let gpu = (*h != *o) && (*t == *o);
+        let merged = if gpu { *h } else { *t };
+        let changed = merged != *t;
+        *t = merged;
+        *h = merged;
+        match (changed, run_start) {
+            (true, None) => run_start = Some(base + i),
+            (false, Some(start)) => {
+                push(start, base + i - start);
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = run_start {
+        push(start, base + title.len() - start);
+    }
+}
+
 fn back_piece(
     host: &mut [u8],
     old: &[u8],
@@ -3607,6 +3780,12 @@ fn back_piece(
     // data (one cleared a bit of a record the title had already replaced,
     // and copying it back broke the title's object: an access violation
     // through 0xffffffff00000000; PalmVIDev e0b70476, VIctory f39c6c2).
+    #[cfg(target_arch = "x86_64")]
+    if avx2_compare() && n >= 32 {
+        // SAFETY: the processor has AVX2 and the slices are `n` bytes.
+        unsafe { back_piece_avx2(host, old, title, runs) };
+        return (!runs.is_empty()).then_some((first, n));
+    }
     mask.clear();
     mask.resize(n, 0);
     let mut differs = 0u8;
@@ -3670,6 +3849,61 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
+    #[cfg(target_arch = "x86_64")]
+    if avx2_compare() && n >= 64 {
+        // SAFETY: the processor has AVX2 and both slices cover `n` bytes.
+        return unsafe { changed_runs_avx2(now, was, n) };
+    }
+    changed_runs_scalar(now, was, n)
+}
+
+/// [`changed_runs`] using 64-byte AVX2 compares and runs taken from bitmasks.
+///
+/// # Safety
+/// AVX2, and `now` and `was` each cover at least `n` bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8], n: usize) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    let np = now.as_ptr();
+    let wp = was.as_ptr();
+    while i + 64 <= n {
+        // SAFETY: `i + 64 <= n`.
+        let (eq0, eq1) = unsafe {
+            let a0 = _mm256_loadu_si256(np.add(i).cast());
+            let b0 = _mm256_loadu_si256(wp.add(i).cast());
+            let a1 = _mm256_loadu_si256(np.add(i + 32).cast());
+            let b1 = _mm256_loadu_si256(wp.add(i + 32).cast());
+            (_mm256_movemask_epi8(_mm256_cmpeq_epi8(a0, b0)), _mm256_movemask_epi8(_mm256_cmpeq_epi8(a1, b1)))
+        };
+        if (eq0 & eq1) != -1i32 {
+            let differ = u64::from((!eq0) as u32) | (u64::from((!eq1) as u32) << 32);
+            push_diff_mask(&mut runs, i, differ);
+        }
+        i += 64;
+    }
+    while i < n {
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        match runs.last_mut() {
+            Some((a, len)) if *a + *len == first => *len += i - first,
+            _ => runs.push((first, i - first)),
+        }
+    }
+    runs
+}
+
+fn changed_runs_scalar(now: &[u8], was: &[u8], n: usize) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
@@ -3715,6 +3949,19 @@ fn land_echo() -> bool {
     crate::toggled!("VICTORY_LAND_ECHO")
 }
 
+/// Whether every page a copy in the card's memory held before and that is
+/// written since is looked at 4 KiB at a time as [`land_echo`] looks at the
+/// pages a landing wrote, and only the 4 KiB that changed go up
+/// (`VICTORY_TAKE_BLOCKS=1`; off: the page goes up whole; `VICTORY_AB` can
+/// name it). Exact: a 4 KiB block whose title bytes equal the CPU's side is
+/// already what the card holds.
+///
+/// Ported from ProjectLeonida/mandy (`LEONIDA_TAKE_BLOCKS`, 6d0ba44f,
+/// d920d850): there 27 -> 10 MB a frame over the bus, frame -1.69 +-0.38 ms.
+fn take_blocks() -> bool {
+    crate::asked_for!("VICTORY_TAKE_BLOCKS")
+}
+
 /// Since the last frame-rate line: bytes found to be a landing's alone, and
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -3746,6 +3993,97 @@ pub(crate) fn write_combined_freed(at: usize, len: usize) {
             to <= at || from >= end
         }
     });
+}
+
+/// Whether the write-combined parts of a mixed copy (one whose title memory is partly
+/// write-combined, as the 32-bit graphics heap: its 47 MB `0x2404` part beside 100 MB of
+/// cached memory) are left out of the copy-back of shader writes:
+/// `VICTORY_WC_SUBRANGE_NO_BACK=1` (1), or only checked with `=verify` (2, [`crate::wcverify`]:
+/// everything is copied back, and what would have been left out is watched for the CPU's first
+/// touch); off by default (0). Only parts of regions of at least [`wc_subrange_min`], in copies
+/// with a side on the card of at least that size. With it (either mode) the title's
+/// write-combined regions are noted from `XMemVirtualAlloc`, the placeholder parts too
+/// ([`title_memory_write_combined_wanted`]), which also lets `VICTORY_WC_NO_BACK` and
+/// `VICTORY_WC_BAR` see them.
+///
+/// Ported from ProjectLeonida/mandy f85d1790a (hardly-relevant) and 51fbf718b (NotRexed, on by
+/// default there): card -0.99 +-0.40 ms a frame, submitting thread -0.99 +-0.40 (RTX 4060 Ti
+/// 16 GB). Not known to be exact: the whole-copy rule (`VICTORY_WC_NO_BACK` without a size
+/// limit) turned cutscenes near black here; run `verify` first.
+pub fn wc_subrange_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_WC_SUBRANGE_NO_BACK").as_deref() {
+        Ok("1") => 1,
+        Ok("verify") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether `XMemVirtualAlloc` notes the title's write-combined regions
+/// ([`title_memory_write_combined`]; [`wc_subrange_mode`]).
+pub fn title_memory_write_combined_wanted() -> bool {
+    wc_subrange_mode() != 0
+}
+
+/// The smallest write-combined region, and copy, [`wc_subrange_mode`] acts on, in bytes
+/// (`VICTORY_WC_SUBRANGE_MIN_KB`, 1024 by default as mandy's `LEONIDA_WC_NO_BACK_MIN_KB`).
+fn wc_subrange_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_WC_SUBRANGE_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) * 1024
+    })
+}
+
+/// The parts of `[start, end)` in write-combined regions of at least `min` bytes, cut to it,
+/// in order and joined where they touch.
+fn write_combined_parts(start: u64, end: u64, min: u64) -> Vec<(u64, u64)> {
+    if start >= end {
+        return Vec::new();
+    }
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    let mut parts: Vec<(u64, u64)> = all
+        .iter()
+        .filter(|&&(from, to)| from < end && to > start && to - from >= min)
+        .map(|&(from, to)| (from.max(start), to.min(end)))
+        .collect();
+    drop(all);
+    parts.sort_unstable();
+    let mut joined: Vec<(u64, u64)> = Vec::with_capacity(parts.len());
+    for (from, to) in parts {
+        match joined.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => joined.push((from, to)),
+        }
+    }
+    joined
+}
+
+/// `[start, end)` without `parts` (in order, inside it).
+fn outside_parts(start: u64, end: u64, parts: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut kept = Vec::with_capacity(parts.len() + 1);
+    let mut at = start;
+    for &(from, to) in parts {
+        if from > at {
+            kept.push((at, from));
+        }
+        at = at.max(to);
+    }
+    if at < end {
+        kept.push((at, end));
+    }
+    kept
+}
+
+/// How `[start, start + len)` lies in write-combined title memory: 2 all of it in one region,
+/// 3 part of it in regions of at least `min` bytes, 1 neither.
+fn write_combined_kind(start: u64, len: u64, min: u64) -> u8 {
+    if is_write_combined(start, len) {
+        2
+    } else if write_combined_parts(start, start.saturating_add(len), min).is_empty() {
+        1
+    } else {
+        3
+    }
 }
 
 /// Whether all of `[start, start + len)` lies in write-combined title memory
@@ -4325,6 +4663,8 @@ fn under_wide() -> bool {
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     let put = put_changed_noted(at, title, merged);
+    // (`VICTORY_WC_SUBRANGE_NO_BACK=verify`) Pages watched there are watched again.
+    crate::wcverify::landed(at, title.len());
     // (Coder J, `VICTORY_KNOWN_WRITES`) Noted again once the bytes are in:
     // `watch::landing` notes before them.
     crate::knownwrites::landed(at, title.len());
@@ -4730,6 +5070,9 @@ impl Drop for Shadow {
                 ARENA_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else if card.arena == Arena::Spilled {
                 ARENA_SPILLED_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+            } else if window && card.sparse.is_some() {
+                // (Tile by tile: its tiles are counted by `crate::sparse`, and go back
+                // when the card's field is dropped.)
             } else if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
@@ -4930,7 +5273,7 @@ mod landing_tests {
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         let mut dirty = copy.take_dirty();
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
@@ -4938,13 +5281,39 @@ mod landing_tests {
         assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
         // Looked at: from here on as any other.
         let (from, to) = page(1, 2);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
         let (from, to) = page(3, 4);
-        copy.take_landed(from, from + 100);
-        copy.take_landed(from, to);
+        copy.take_landed(from, from + 100, false);
+        copy.take_landed(from, to, false);
+        assert_eq!(copy.take_dirty(), []);
+        drop(room);
+    }
+
+    /// With every page looked at ([`super::take_blocks`]), only the 4 KiB the
+    /// title changed go up, landing or not.
+    #[test]
+    fn only_the_blocks_the_title_changed_go_up() {
+        const PAGES: usize = 6;
+        let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        // SAFETY (both): in `room`.
+        unsafe {
+            ((title + KERNEL_PAGE + 100) as *mut u8).write_volatile(9);
+            ((title + 4 * KERNEL_PAGE + 4095) as *mut u8).write_volatile(9);
+        }
+        copy.take_landed(title, title + PAGES * KERNEL_PAGE, true);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
+        assert_eq!(super::joined(dirty), [part(1, 2), part(4, 5)]);
+        assert_eq!((side[KERNEL_PAGE + 100], side[4 * KERNEL_PAGE + 4095]), (9, 9));
+        // Nothing changed since: nothing goes up.
+        copy.take_landed(title, title + PAGES * KERNEL_PAGE, true);
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
@@ -5851,12 +6220,21 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // (`VICTORY_INDIRECT_BATCH=4`: every range shaders may write is noted for the open
+        // batch, whatever is done about copying it back.)
+        if crate::draw::batches() == 4 {
+            list.note_batch_write(address, len.min(self.left(address)));
+        }
         crate::inbuf::written(self);
         // A slot made before a longer window took the place of this one's
         // window may be what the shaders write through.
         self.forward(address, len, |before, address, len| before.gpu_writes(list, address, len));
         #[cfg(feature = "diagnostics")]
         crate::facewatch::wrote(self.face_side(), address, len);
+        // (`VICTORY_WINDOWS_SPARSE`) A window on the card tile by tile: what
+        // shaders may write has memory before they do, whether their writes
+        // come back or stay.
+        self.want_tiles(address, len);
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -5883,7 +6261,62 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // (`VICTORY_WC_SUBRANGE_NO_BACK=1`) The write-combined parts of a mixed copy stay on the card.
+        if let Some(kept) = self.wc_kept(address, len) {
+            for (from, to) in kept {
+                list.defer_gpu_write(self, from as usize, (to - from) as usize);
+            }
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// (`VICTORY_WC_SUBRANGE_NO_BACK=1`) What of `[address, address + len)` is copied back when
+    /// the copy is a mixed one: the range without its write-combined parts (counted in
+    /// [`WC_LEFT`]). `None`: all of it, as without the switch.
+    fn wc_kept(&self, address: u64, len: u64) -> Option<Vec<(u64, u64)>> {
+        if wc_subrange_mode() != 1 || len == 0 {
+            return None;
+        }
+        let parts = self.wc_parts(address, address + len)?;
+        WC_LEFT.fetch_add(parts.iter().map(|&(a, b)| b - a).sum(), Ordering::Relaxed);
+        Some(outside_parts(address, address + len, &parts))
+    }
+
+    /// The write-combined parts of `[from, to)` that [`wc_subrange_mode`] acts on in this copy
+    /// (a mixed one with a side on the card, of at least [`wc_subrange_min`]); `None` if none.
+    fn wc_parts(&self, from: u64, to: u64) -> Option<Vec<(u64, u64)>> {
+        let min = wc_subrange_min();
+        if self.card.is_none() || self.len < min || self.wc_kind() != 3 {
+            return None;
+        }
+        Some(write_combined_parts(from, to, min)).filter(|p| !p.is_empty())
+    }
+
+    /// (`VICTORY_WC_SUBRANGE_NO_BACK=verify`) A merge put bytes into `[title_at, title_at + len)`
+    /// of title memory: what of it the switch would have left on the card is noted
+    /// ([`crate::wcverify::merged`]).
+    /// `later`: the merge goes on through the title's own address, and the pages are watched at
+    /// its end ([`crate::wcverify::landed`]).
+    pub(crate) fn wc_verify_merged(&self, title_at: usize, len: usize, later: bool) {
+        if !crate::wcverify::on() || len == 0 {
+            return;
+        }
+        let from = title_at as u64;
+        if let Some(parts) = self.wc_parts(from, from + len as u64) {
+            for (a, b) in parts {
+                crate::wcverify::merged(a as usize, (b - a) as usize, later);
+            }
+        }
+    }
+
+    /// (`VICTORY_WINDOWS_SPARSE`) Shaders may write `[address, address + len)`:
+    /// a window on the card tile by tile gives those tiles memory first.
+    fn want_tiles(self: &Arc<Self>, address: u64, len: u64) {
+        if let Some(tiles) = self.sparse() {
+            let from = address.saturating_sub(self.start) as usize;
+            tiles.want(self, from, from.saturating_add(len.min(self.left(address)) as usize));
+        }
     }
 
     /// Shaders of `list` may write `[address, address + len)` through an
@@ -5893,7 +6326,12 @@ impl Shadow {
     /// ([`title_memory_gpu_readonly`]) when `VICTORY_GPU_RO_SKIP` is enabled.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
+        // (`VICTORY_INDIRECT_BATCH=4`, as in [`Shadow::gpu_writes`].)
+        if crate::draw::batches() == 4 {
+            list.note_batch_write(address, len.min(self.left(address)));
+        }
         crate::inbuf::written(self);
+        self.want_tiles(address, len);
         if self.place.is_some() {
             list.note_in_place_write(address as usize, len.min(self.left(address)) as usize);
             return;
@@ -5909,6 +6347,19 @@ impl Shadow {
         if len == 0 {
             return;
         }
+        // (`VICTORY_WC_SUBRANGE_NO_BACK=1`) The write-combined parts of a mixed copy stay on the card.
+        if let Some(kept) = self.wc_kept(address, len) {
+            self.written.store(true, Ordering::Relaxed);
+            for (from, to) in kept {
+                self.shader_writes_part(list, from, to - from, pipeline);
+            }
+            return;
+        }
+        self.shader_writes_part(list, address, len, pipeline);
+    }
+
+    /// [`Shadow::shader_writes`] of `[address, address + len)`, inside the copy.
+    fn shader_writes_part(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         if gpu_ro_skip()
             && let Some(ranges) = writable_subranges(address, len)
         {
@@ -5948,13 +6399,19 @@ impl Shadow {
     /// Whether all of the copy's title memory was asked for write-combined
     /// ([`title_memory_write_combined`]); found once.
     fn write_combined(&self) -> bool {
-        // 0 unknown, 1 no, 2 yes.
+        self.wc_kind() == 2
+    }
+
+    /// Whether the copy's title memory is write-combined: 2 all of it, 3 part of it (in regions
+    /// of at least [`wc_subrange_min`]), 1 none; found once.
+    fn wc_kind(&self) -> u8 {
+        // 0 unknown, 1 no, 2 yes, 3 partly.
         match self.wc.load(Ordering::Relaxed) {
-            1 => false,
-            2 => true,
+            k @ 1..=3 => k,
             _ => {
-                let wc = is_write_combined(self.start, self.len);
-                self.wc.store(if wc { 2 } else { 1 }, Ordering::Relaxed);
+                let kind = write_combined_kind(self.start, self.len, wc_subrange_min());
+                let wc = kind == 2;
+                self.wc.store(kind, Ordering::Relaxed);
                 if wc {
                     tracing::info!(
                         start = format_args!("{:#x}", self.start),
@@ -5962,7 +6419,7 @@ impl Shadow {
                         "write-combined title memory: what shaders write in its copy is not copied back (VICTORY_WC_NO_BACK)"
                     );
                 }
-                wc
+                kind
             }
         }
     }
@@ -6100,6 +6557,11 @@ impl Shadow {
     /// Covers card and non-card copies, compared and uncompared ranges, and
     /// both relay and synchronous paths.
     fn check_gpu_ro_merge(&self, title_at: usize, len: usize, path: &'static str) {
+        // (`VICTORY_WC_SUBRANGE_NO_BACK=verify`; a landing's pieces are noted page by page in
+        // `crate::land`.)
+        if !matches!(path, "land_card" | "land_back") {
+            self.wc_verify_merged(title_at, len, false);
+        }
         if !gpu_ro_check() || len == 0 {
             return;
         }
@@ -7527,8 +7989,9 @@ impl Shadow {
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
     /// is written since: where it may be only the landing that wrote it, the
     /// 4 KiB that title memory and the CPU's side have alike are left as they
-    /// are, and nothing of them is sent ([`land_echo`]).
-    fn take_landed(&self, from: usize, to: usize) -> usize {
+    /// are, and nothing of them is sent ([`land_echo`]). With `all`, every
+    /// page of it is looked at so ([`take_blocks`]).
+    fn take_landed(&self, from: usize, to: usize, all: bool) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -7542,11 +8005,12 @@ impl Shadow {
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                 let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                let landed = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
                 // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
+                if landed && next - at == KERNEL_PAGE {
                     bits[page / 64] &= !(1 << (page % 64));
                 }
+                let noted = landed || all;
                 match runs.last_mut() {
                     Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
                     _ => runs.push((at, next, noted)),
@@ -7594,8 +8058,11 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
+            if known && self.card.is_some() && !crate::host::upcheck::on() && !self.direct() {
+                let blocks = take_blocks();
+                if blocks || (self.landing.load(Ordering::Acquire) && land_echo()) {
+                    return self.take_landed(from, to, blocks);
+                }
             }
             return self.copy(from, to);
         };
@@ -7646,6 +8113,19 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        // (`VICTORY_WINDOWS_DIRECT`) A window on the card tile by tile: nothing
+        // is copied here. The range is noted, and the submission's send reads
+        // title memory for it (`crate::sparse::step`): the CPU's side does not
+        // hold it.
+        if from < to
+            && self.direct()
+            && let Some(card) = &self.card
+        {
+            card.gone.store(true, Ordering::Release);
+            self.changed(from - start, to - start);
+            self.card_changed(from - start, to - start);
+            return to - from;
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -7911,6 +8391,56 @@ impl Shadow {
     /// Of a copy in the card's memory: where its CPU side is.
     pub(crate) fn card_data(&self) -> *const u8 {
         self.data
+    }
+
+    /// Of a window whose card side has no memory of its own
+    /// (`crate::sparse`): its tiles.
+    pub(crate) fn sparse(&self) -> Option<&crate::sparse::Tiles> {
+        self.card.as_ref()?.sparse.as_ref()
+    }
+
+    /// Whether a refresh leaves the CPU's side alone and the send reads
+    /// title memory (`crate::sparse::direct`): a window made tile by tile
+    /// whose shader writes are not compared against the CPU's side, and which
+    /// does not send changed words only (both read the CPU's side).
+    fn direct(&self) -> bool {
+        self.card.as_ref().is_some_and(|c| c.sparse.is_some() && !c.twin_kept.load(Ordering::Acquire))
+            && !self.changes_only.load(Ordering::Relaxed)
+            && crate::sparse::direct()
+            && !send_changed()
+            && !crate::host::upcheck::on()
+    }
+
+    /// Whether the CPU's side does not hold what refreshes noted since it
+    /// was last filled whole ([`Shadow::direct`]).
+    pub(crate) fn twin_gone(&self) -> bool {
+        self.card.as_ref().is_some_and(|c| c.gone.load(Ordering::Acquire))
+    }
+
+    /// Whether what shaders write of this window is compared with its CPU's
+    /// side ([`Shadow::twin_kept_from_here`]).
+    pub(crate) fn twin_compared(&self) -> bool {
+        self.card.as_ref().is_some_and(|c| c.twin_kept.load(Ordering::Acquire))
+    }
+
+    /// (`VICTORY_WINDOWS_DIRECT`) Shader writes of this window are about to be
+    /// compared with its CPU's side: refreshes write the CPU's side from here
+    /// on, and if they left it alone before, it takes title memory whole
+    /// again, which goes whole to the card with this submission's sends: both
+    /// sides hold the same before its shaders run. Called by the thread that
+    /// prepares the submission, before what changed is gathered.
+    pub(crate) fn twin_kept_from_here(&self) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        if card.sparse.is_none() {
+            return;
+        }
+        card.twin_kept.store(true, Ordering::Release);
+        if !card.gone.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        self.copy(self.start as usize, (self.start + self.len) as usize);
     }
 
     /// Diagnostics: of a copy in the card's memory, what its CPU side holds
@@ -8290,6 +8820,9 @@ impl Shadow {
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
                 arena: Arena::No,
+                sparse: None,
+                gone: Default::default(),
+                twin_kept: Default::default(),
             });
         }
         let shadow = Arc::new(shadow);
@@ -8494,6 +9027,9 @@ mod land_tests {
                 me: std::sync::OnceLock::new(),
             size: len as u64,
             arena: super::Arena::No,
+            sparse: None,
+            gone: Default::default(),
+            twin_kept: Default::default(),
         });
         Some(shadow)
     }
@@ -9101,6 +9637,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 me: std::sync::OnceLock::new(),
                 size,
                 arena: Arena::No,
+                sparse: None,
+                gone: Default::default(),
+                twin_kept: Default::default(),
             }
         });
         if card.is_none() { crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0)); }
@@ -9607,6 +10146,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         me: std::sync::OnceLock::new(),
         size: len,
         arena,
+        sparse: None,
+        gone: Default::default(),
+        twin_kept: Default::default(),
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -9856,6 +10398,14 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.mapped = true;
         return Some(Arc::new(shadow));
     }
+    // (`VICTORY_WINDOWS_SPARSE`) On the card tile by tile.
+    // (Over the tiles' budget, `crate::sparse::refuse`: made as before.)
+    if crate::sparse::on()
+        && !crate::sparse::refuse(len)
+        && let Some(shadow) = sparse_window(start, len)
+    {
+        return Some(shadow);
+    }
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the CPU's side beside it. With `card_late`, later.
     let card_side: fn(u64) -> Option<ID3D12Resource> =
@@ -9876,6 +10426,9 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
             me: std::sync::OnceLock::new(),
             size: len,
             arena: Arena::No,
+            sparse: None,
+            gone: Default::default(),
+            twin_kept: Default::default(),
         }
     });
     if card.is_none() { crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}")); }
@@ -9893,6 +10446,42 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if shadow.card.is_some() {
         carded(&shadow);
     }
+    Some(shadow)
+}
+
+/// (`VICTORY_WINDOWS_SPARSE`, ported from fxceless/blackbebecomp 52c867c) A window whose card
+/// side is a reserved buffer that takes the card's memory 64 KiB tile by tile as sends bring it
+/// bytes that are not zero (`crate::sparse`), and whose CPU's side is process memory the card
+/// never reads: nothing of it is in the PC's memory shared with the card. `None`: made as before.
+fn sparse_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    let host = host()?;
+    if !host.card_ready() {
+        return None;
+    }
+    let buffer = host.sparse_buffer(len)?;
+    let (staging, data) = CardCpu::private(len)?;
+    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card, tile by tile"));
+    let card = Card {
+        staging,
+        before: std::sync::OnceLock::new(),
+        before_lock: Mutex::new(()),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        touched: Default::default(),
+        me: std::sync::OnceLock::new(),
+        size: len,
+        arena: Arena::No,
+        sparse: Some(crate::sparse::Tiles::new(len)),
+        gone: Default::default(),
+        twin_kept: Default::default(),
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.window = true;
+    shadow.card = Some(card);
+    let shadow = Arc::new(shadow);
+    carded(&shadow);
     Some(shadow)
 }
 
@@ -10503,7 +11092,39 @@ mod alloc_outside_tests {
 
 #[cfg(test)]
 mod write_combined_tests {
-    use super::{is_write_combined, title_memory_write_combined, wc_bar_allowed, write_combined_freed};
+    use super::{
+        is_write_combined, outside_parts, title_memory_write_combined, wc_bar_allowed, write_combined_freed, write_combined_kind,
+        write_combined_parts,
+    };
+
+    /// (`VICTORY_WC_SUBRANGE_NO_BACK`) The 32-bit graphics heap's parts as mandy's test models them:
+    /// a copy over cached, write-combined and cached memory keeps only the cached parts; regions
+    /// under the size floor are not taken; touching regions join.
+    #[test]
+    fn write_combined_parts_of_a_mixed_copy() {
+        let base = 0x7c00_0000_0000u64;
+        let mib = 1 << 20;
+        // [10M, 38M) write-combined in two regions that touch, [38M, 85M) another, a 512 KiB one at 190M.
+        title_memory_write_combined((base + 10 * mib) as usize, mib as usize);
+        title_memory_write_combined((base + 11 * mib) as usize, (27 * mib) as usize);
+        title_memory_write_combined((base + 38 * mib) as usize, (47 * mib) as usize);
+        title_memory_write_combined((base + 190 * mib) as usize, (512 << 10) as usize);
+        let (start, end) = (base + 5 * mib, base + 185 * mib);
+        assert_eq!(write_combined_parts(start, end, mib), [(base + 10 * mib, base + 85 * mib)]);
+        assert_eq!(outside_parts(start, end, &write_combined_parts(start, end, mib)), [(start, base + 10 * mib), (base + 85 * mib, end)]);
+        assert_eq!(write_combined_kind(start, end - start, mib), 3, "mixed");
+        assert_eq!(write_combined_kind(base + 40 * mib, mib, mib), 2, "inside one region");
+        assert_eq!(write_combined_kind(base + 100 * mib, mib, mib), 1, "none");
+        // The small region is below a 1 MiB floor, and taken at 0.
+        assert!(write_combined_parts(base + 189 * mib, base + 191 * mib, mib).is_empty());
+        assert_eq!(write_combined_kind(base + 189 * mib, 2 * mib, mib), 1);
+        assert_eq!(write_combined_parts(base + 189 * mib, base + 191 * mib, 0), [(base + 190 * mib, base + 190 * mib + (512 << 10))]);
+        // A part at the range's start and end: nothing kept.
+        let (a, b) = (base + 20 * mib, base + 30 * mib);
+        assert!(outside_parts(a, b, &write_combined_parts(a, b, mib)).is_empty());
+        write_combined_freed(base as usize, 200 << 20);
+        assert!(write_combined_parts(start, end, 0).is_empty());
+    }
 
     #[test]
     fn bar_obeys_write_back_policy_unless_legacy_mode_is_selected() {
@@ -11619,3 +12240,105 @@ mod arena_card_tests {
 
 #[cfg(test)]
 mod file_backing_tests;
+
+/// The AVX2 forms of the copy-back's merges and compares give the plain loops' bytes and runs
+/// (`VICTORY_AVX2_COMPARE`; from ProjectLeonida/mandy 04d40581).
+#[cfg(all(test, target_arch = "x86_64"))]
+mod avx2_tests {
+    #[test]
+    fn avx2_merge_back_and_runs_match_the_plain_loops() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for len in [0usize, 1, 7, 31, 32, 33, 63, 64, 65, 95, 128, 255, 513, 4097] {
+            for density in [6usize, 2, 1] {
+                let old: Vec<u8> = (0..len).map(|i| (i * 11 + 3) as u8).collect();
+                let mut now = old.clone();
+                let mut title0 = old.clone();
+                for _ in 0..(len / density).max(1) {
+                    if len == 0 {
+                        break;
+                    }
+                    let idx = next() as usize % len;
+                    now[idx] ^= (next() & 0xff) as u8;
+                    if next() & 3 == 0 {
+                        title0[idx] ^= 0x3c;
+                    }
+                    if next() & 7 == 0 {
+                        let other = next() as usize % len;
+                        title0[other] ^= 0x81;
+                    }
+                }
+                // merge_piece
+                let (mut held_s, mut title_s) = (old.clone(), title0.clone());
+                let (mut held_v, mut title_v) = (old.clone(), title0.clone());
+                let s = super::merge_piece_scalar(&now, &mut held_s, &mut title_s);
+                let v = if len >= 32 {
+                    // SAFETY: the processor has AVX2; all three are `len` bytes.
+                    unsafe { super::merge_piece_avx2(&now, &mut held_v, &mut title_v, len) }
+                } else {
+                    super::merge_piece_scalar(&now, &mut held_v, &mut title_v)
+                };
+                assert_eq!((s, &held_s, &title_s), (v, &held_v, &title_v), "merge_piece, {len} bytes");
+                // changed_runs
+                let runs_s = super::changed_runs_scalar(&now, &old, len);
+                // SAFETY: as above.
+                let runs_v = unsafe { super::changed_runs_avx2(&now, &old, len) };
+                assert_eq!(runs_s, runs_v, "changed_runs, {len} bytes");
+                // back_piece's merge: the old loop's bytes and runs
+                let (mut host_o, mut title_o) = (now.clone(), title0.clone());
+                let mut mask = vec![0u8; len];
+                let mut differs = 0u8;
+                for (((t, h), o), m) in title_o.iter_mut().zip(host_o.iter_mut()).zip(&old).zip(mask.iter_mut()) {
+                    let gpu = if (*h != *o) & (*t == *o) { 0xffu8 } else { 0 };
+                    let merged = (*t & !gpu) | (*h & gpu);
+                    *m = merged ^ *t;
+                    differs |= *m;
+                    *t = merged;
+                    *h = merged;
+                }
+                let mut runs_o = Vec::new();
+                let mut i = 0;
+                while differs != 0 && i < len {
+                    while i < len && mask[i] == 0 {
+                        i += 1;
+                    }
+                    let start = i;
+                    while i < len && mask[i] != 0 {
+                        i += 1;
+                    }
+                    if i > start {
+                        runs_o.push((start, i - start));
+                    }
+                }
+                let (mut host_v, mut title_bv, mut runs_bv) = (now.clone(), title0.clone(), Vec::new());
+                // SAFETY: as above.
+                unsafe { super::back_piece_avx2(&mut host_v, &old, &mut title_bv, &mut runs_bv) };
+                assert_eq!((&host_o, &title_o, &runs_o), (&host_v, &title_bv, &runs_bv), "back_piece, {len} bytes");
+                let (mut host_s, mut title_bs, mut runs_bs) = (now.clone(), title0.clone(), Vec::new());
+                super::back_piece_scalar(&mut host_s, &old, &mut title_bs, &mut runs_bs, 0);
+                assert_eq!((&host_o, &title_o, &runs_o), (&host_s, &title_bs, &runs_bs), "back_piece plain, {len} bytes");
+            }
+        }
+    }
+
+    /// A run that crosses blocks of 32 and of 64 bytes is one run.
+    #[test]
+    fn runs_join_across_blocks() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let was = vec![0u8; 256];
+        let mut now = was.clone();
+        now[20..150].fill(1);
+        now[255] = 1;
+        // SAFETY: the processor has AVX2.
+        let runs = unsafe { super::changed_runs_avx2(&now, &was, 256) };
+        assert_eq!(runs, [(20, 130), (255, 1)]);
+    }
+}

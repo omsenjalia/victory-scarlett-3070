@@ -205,6 +205,9 @@ pub unsafe fn install(base: usize) {
     // (F19) `VICTORY_CHUNK_METER` / `VICTORY_CHUNK_COUNT`.
     // SAFETY: the caller's promise.
     unsafe { crate::chunkmeter::install(base) };
+    // (ghidra-thin 5.B) `VICTORY_TOKEN_METER`.
+    // SAFETY: the caller's promise.
+    unsafe { crate::tokenmeter::install(base) };
     // (coder G, F25) `VICTORY_PAGE_KINDS`: the texture-level allocator.
     // SAFETY: the caller's promise.
     unsafe { crate::modules::pagekinds::install(base) };

@@ -303,7 +303,10 @@ impl<W: Work> Lane<W> {
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
+                let parked = Instant::now();
+                let mut why = None;
                 while state.asked == state.served {
+                    why = Some(if state.items.is_empty() { NO_ENTRIES } else { HEAD.load(Relaxed) as usize });
                     gaps::change(Change::Park(if state.items.is_empty() { Reason::NoEntries } else { blocked }));
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -319,6 +322,9 @@ impl<W: Work> Lane<W> {
                     }
                 }
                 gaps::change(Change::Resume);
+                if let Some(why) = why {
+                    HEAD_WAITS[why.min(HEAD_WAITS.len() - 1)].fetch_add(parked.elapsed().as_micros() as u64, Relaxed);
+                }
                 (state.asked, state.next)
             };
             // (Fox port C) The submit thread at work, for the frame log
@@ -455,6 +461,19 @@ impl<W: Work> Lane<W> {
                 // frames (`super::present`). (Not while there is work whose
                 // parts are not known: it may be what is waited for.)
                 let blocked = || {
+                    // (Meter) What the line's head stands at, for the time it parks next.
+                    HEAD.store(
+                        match &heads[0].2 {
+                            None => HEAD_OTHER,
+                            Some(ask) => match W::reason(ask) {
+                                Reason::Recording => HEAD_LISTS,
+                                Reason::Fence => HEAD_FENCE,
+                                Reason::Value => HEAD_VALUE,
+                                _ => HEAD_OTHER,
+                            },
+                        } as u8,
+                        Relaxed,
+                    );
                     #[cfg(feature = "diagnostics")]
                     let tracing = crate::timeline::on();
                     #[cfg(not(feature = "diagnostics"))]
@@ -896,6 +915,19 @@ const ORDER_WAITED: usize = 0;
 const ORDER_LIMIT: usize = 1;
 const ORDER_US: usize = 2;
 
+/// (Meter, always on with the line) What the oldest entry of the line stood
+/// at when the serving thread last found nothing free to run, and the
+/// microseconds that thread parked since the last line by it: lists not
+/// translated yet (`crate::list::thin`), a fence, a memory value, something
+/// else (a present behind work), nothing in the line.
+static HEAD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static HEAD_WAITS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const HEAD_LISTS: usize = 0;
+const HEAD_FENCE: usize = 1;
+const HEAD_VALUE: usize = 2;
+const HEAD_OTHER: usize = 3;
+const NO_ENTRIES: usize = 4;
+
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
 fn runs_most() -> usize {
@@ -1116,11 +1148,37 @@ pub(super) fn present(
 ) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
+    paced();
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// (Meter, the paired frames) Since the last line: present calls timed
+/// against the one before, the microseconds between them, the summed
+/// difference of each interval from the one before, and intervals under
+/// half the one before (the second of a pair).
+static PACE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A present call: its interval from the one before ([`PACE`]).
+fn paced() {
+    static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let now = Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, before)) = *last {
+        let us = now.duration_since(at).as_micros() as u64;
+        PACE[0].fetch_add(1, Relaxed);
+        PACE[1].fetch_add(us, Relaxed);
+        if before > 0 {
+            PACE[2].fetch_add(us.abs_diff(before), Relaxed);
+            PACE[3].fetch_add(u64::from(2 * us < before), Relaxed);
+        }
+        *last = Some((now, us));
+    } else {
+        *last = Some((now, 0));
+    }
 }
 
 /// For the frame-rate line.
@@ -1145,6 +1203,28 @@ pub(super) fn line(frames: f64) {
         s[DRAINS] / frames,
         s[FORCED] / frames,
         s[JOINED] / frames
+    );
+    let p: Vec<f64> = PACE.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
+    let (blocked, blocked_us) = crate::fence::blocked_waits();
+    tracing::info!(
+        "present calls: {:.0}, {:.1} ms apart on average, each interval {:.1} ms from the one before on average, {:.0} \
+         under half the one before (pairs); the title's blocking fence waits per frame: {:.2}, {:.2} ms",
+        p[0],
+        p[1] / 1e3 / p[0].max(1.0),
+        p[2] / 1e3 / p[0].max(1.0),
+        p[3],
+        blocked as f64 / frames,
+        blocked_us as f64 / 1e3 / frames,
+    );
+    let h: Vec<f64> = HEAD_WAITS.iter().map(|s| s.swap(0, Relaxed) as f64 / 1000.0 / frames).collect();
+    tracing::info!(
+        "the line's head waited per frame (the serving thread parked): {:.2} ms for lists not translated, {:.2} for \
+         fences, {:.2} for memory values, {:.2} for other things, {:.2} with nothing in the line",
+        h[HEAD_LISTS],
+        h[HEAD_FENCE],
+        h[HEAD_VALUE],
+        h[HEAD_OTHER],
+        h[NO_ENTRIES]
     );
     if crate::memory::bvh_order() {
         let o: Vec<f64> = ORDER.iter().map(|s| s.swap(0, Relaxed) as f64).collect();

@@ -703,6 +703,10 @@ pub fn run(
     // The title's FidelityFX calls go through ours when DLSS or frame
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    // The title's structure builder tells the host what it built, for the
+    // PC's ray-tracing structures (VICTORY_RT_NATIVE=1, default off; bound as
+    // before otherwise). (fxceless/blackbebecomp 52c867c)
+    let interposed = victory_hle::modules::rtbuild::Interpose { inner: &interposed };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
     // (merge) Keyboard prompts only with `VICTORY_PROMPTS=keys` (OP-lite: the title as it is).
     if execute && std::env::var_os("VICTORY_PROMPTS").is_some_and(|mode| mode == "keys") {

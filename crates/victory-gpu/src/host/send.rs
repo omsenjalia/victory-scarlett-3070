@@ -405,8 +405,14 @@ fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize
     (pieces, tasks)
 }
 
-/// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
+/// Takes what `dirty` sends up out of the CPU sides, or from where `sources`
+/// says the bytes of an entry's ranges are (windows whose CPU's side is not
+/// written, `crate::sparse`, `VICTORY_WINDOWS_DIRECT`).
+pub(super) fn take(
+    host: &Host,
+    dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
+    sources: &crate::sparse::Sources,
+) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
@@ -454,32 +460,76 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_moves);
-    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
+    // (`VICTORY_WINDOWS_SPARSE_TITLE`) Runs copied out of title memory, whose
+    // pages may not be there (they read as zeros): with `copy_mapped`.
+    let mut title_moves: Vec<(usize, usize, usize)> = Vec::new();
+    for (entry, ((shadow, ranges), copy)) in dirty.iter().zip(&copies).enumerate() {
         if !copy.runs.is_empty() {
-            let from = shadow.card_data() as usize;
-            moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+            match sources.of(entry) {
+                // (`VICTORY_WINDOWS_DIRECT`) The runs are the ranges that are not
+                // short, in order; their bytes where the step read them, or
+                // title memory.
+                Some(at) => {
+                    let long = ranges.iter().zip(at).enumerate().filter(|(_, (r, _))| !short(r)).map(|(j, (_, &at))| (j, at));
+                    for (&(_, to, n), (j, at)) in copy.runs.iter().zip(long) {
+                        let to = memory.data + to as usize;
+                        if sources.from_title(entry, j) {
+                            title_moves.push((at, to, n));
+                        } else {
+                            moves.push((at, to, n));
+                        }
+                    }
+                }
+                None => {
+                    let from = shadow.card_data() as usize;
+                    moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+                }
+            }
         }
     }
-    let work: Vec<(usize, &[(usize, usize)], usize)> = chunk_plans
+    // (entry, first range's number, the ranges, where their pairs go)
+    let work: Vec<(usize, usize, &[(usize, usize)], usize)> = chunk_plans
         .into_iter()
         .map(|(dirty_idx, start, end, rel_bytes)| {
-            let (shadow, ranges) = &dirty[dirty_idx];
-            let from = shadow.card_data() as usize;
+            let ranges = &dirty[dirty_idx].1;
             let to = memory.data + copies[dirty_idx].pairs.0 as usize + rel_bytes as usize;
-            (from, &ranges[start..end], to)
+            (dirty_idx, start, &ranges[start..end], to)
         })
         .collect();
     let run_scatter = |i: usize| {
-        let (from, ranges, to) = work[i];
+        let (entry, first, ranges, to) = work[i];
+        let cpu_side = dirty[entry].0.card_data() as usize;
+        let at = sources.of(entry);
         let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
+        for (j, &(a, b)) in ranges.iter().enumerate().filter(|(_, r)| short(r)) {
+            // Where offset 0 of the copy would be for this range's bytes.
+            let from = match at {
+                Some(at) => at[first + j].wrapping_sub(a),
+                None => cpu_side,
+            };
+            if sources.from_title(entry, first + j) {
+                // (Title memory: the step reads the ranges that go as words,
+                // so this is not met; if it were, its pages may not be there.)
+                let mut words = vec![0u8; b - a];
+                crate::host::copy_mapped(words.as_mut_ptr(), from.wrapping_add(a) as *const u8, b - a, false);
+                for (k, offset) in (a..b).step_by(4).enumerate() {
+                    let word = u32::from_le_bytes([words[4 * k], words[4 * k + 1], words[4 * k + 2], words[4 * k + 3]]);
+                    // SAFETY: inside the memory, which has room for every
+                    // pair, as below.
+                    unsafe {
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
+                }
+                continue;
+            }
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these
                 // ranges) and inside the memory, which has room for every
                 // pair, a piece of work's behind the last one's.
                 unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
+                    let word = (from.wrapping_add(offset) as *const u32).read_unaligned();
                     to.write([offset as u32, word]);
                     to = to.add(1);
                 }
@@ -488,7 +538,9 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     };
     STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    let beside = beside();
+    // (The bytes `sources` holds are let go when the sends are taken: no copy
+    // of them is left running.)
+    let beside = beside() && !sources.any();
     let parallelize_copies =
         !beside && !moves.is_empty() && (!work.is_empty() || total_run_bytes >= PARALLEL_COPY_MIN_BYTES);
     let mut copying = None;
@@ -528,6 +580,21 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
                 // SAFETY: inside the CPU-side mapping and `memory.data`.
                 unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
             }
+        }
+    }
+    if !title_moves.is_empty() {
+        let (pieces, tasks) = pack_copy_tasks(&title_moves);
+        let one = |i: usize| {
+            let (lo, hi) = tasks[i];
+            for &(from, to, len) in &pieces[lo..hi] {
+                // (Pages that are not there read as zeros.)
+                crate::host::copy_mapped(to as *mut u8, from as *const u8, len, false);
+            }
+        };
+        if tasks.len() > 1 {
+            crate::land::each_under(tasks.len(), &one);
+        } else if tasks.len() == 1 {
+            one(0);
         }
     }
     STATS[2].fetch_add(total_pair_words, Ordering::Relaxed);
