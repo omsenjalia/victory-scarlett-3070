@@ -26,7 +26,10 @@ const BUTTONS: &[(&str, u32)] = &[
     ("DpadLeft", LEFT),
     ("DpadRight", RIGHT),
 ];
-const AXES: [&str; 6] = ["LT", "RT", "MoveLeft", "MoveRight", "MoveDown", "MoveUp"];
+const AXES: [&str; 10] = [
+    "LT", "RT", "MoveLeft", "MoveRight", "MoveDown", "MoveUp", "RightLeft", "RightRight",
+    "RightDown", "RightUp",
+];
 
 /// The mouse wheel as two pseudo virtual keys. Real keyboards have no VK 0x0E or 0x0F (both
 /// unassigned, above the mouse buttons 0x01-0x06), so they cannot collide with a key.
@@ -113,7 +116,7 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
 
 struct Bindings {
     buttons: Vec<(u8, u32)>,
-    axes: [Vec<u8>; 6],
+    axes: [Vec<u8>; 10],
     sensitivity: f32,
 }
 
@@ -392,8 +395,10 @@ pub(super) fn sample() -> Option<PadState> {
         right_trigger: axes[1],
         left_x: axes[3] - axes[2],
         left_y: axes[5] - axes[4],
-        right_x: m.stick[0],
-        right_y: m.stick[1],
+        // The keys add to the mouse's stick, so I J K L steer the camera beside it; both
+        // together never leave the unit square.
+        right_x: (axes[7] - axes[6] + m.stick[0]).clamp(-1.0, 1.0),
+        right_y: (axes[9] - axes[8] + m.stick[1]).clamp(-1.0, 1.0),
     })
 }
 
@@ -421,10 +426,13 @@ mod tests {
     #[test]
     fn shipped_profile_maps_triggers_and_vehicle() {
         let b = parse(include_str!("../../../../bindings.ini")).unwrap();
-        assert_eq!(b.axes[1], [1]);
-        assert_eq!(b.axes[0], [2]);
+        assert_eq!(b.axes[1], [b'C', 1]);
+        assert_eq!(b.axes[0], [b'Z', 2]);
+        // The right stick's keys: I up, J left, K down, L right (the README's table).
+        assert_eq!(&b.axes[6..10], &[&[b'J'][..], &[b'L'], &[b'K'], &[b'I']]);
         assert!(b.buttons.contains(&(b'F', Y)));
         assert!(parse("RT=NotAKey").is_err());
+        assert!(parse("RightUp=NotAKey").is_err());
     }
 
     /// A file that did not read at the start is read again once KEY BINDINGS wrote it, not

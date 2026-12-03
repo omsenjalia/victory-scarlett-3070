@@ -1644,11 +1644,15 @@ mod binds {
 
     pub(super) const SENSITIVITY: &str = "Sensitivity";
     /// The name in the file, and on the line.
-    pub(super) const ROWS: [(&str, &str); 21] = [
+    pub(super) const ROWS: [(&str, &str); 25] = [
         ("MoveUp", "MOVE FORWARD"),
         ("MoveDown", "MOVE BACK"),
         ("MoveLeft", "MOVE LEFT"),
         ("MoveRight", "MOVE RIGHT"),
+        ("RightUp", "LOOK UP"),
+        ("RightDown", "LOOK DOWN"),
+        ("RightLeft", "LOOK LEFT"),
+        ("RightRight", "LOOK RIGHT"),
         ("RT", "RT (SHOOT, ACCELERATE)"),
         ("LT", "LT (AIM, BRAKE)"),
         ("A", "A (CONFIRM)"),
