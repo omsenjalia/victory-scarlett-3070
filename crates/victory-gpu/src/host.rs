@@ -16898,6 +16898,10 @@ struct Meter {
     intervals: Vec<f32>,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+    /// The swap chain's present count at the last frame-rate line: the rate
+    /// the screen shows over the next window comes from the change in it
+    /// (with frame generation it grows faster than the frames we render).
+    present_count: u32,
 }
 
 /// (C3, from another-victory-fork f36a0fc) `VICTORY_METER_THREAD=1`, default
@@ -17021,6 +17025,7 @@ impl Meter {
             samples: std::env::var_os("VICTORY_FRAME_SAMPLES").filter(|v| v == "1").map(|_| Vec::new()),
             intervals: Vec::with_capacity(512),
             caption: None,
+            present_count: 0,
         }
     }
 
@@ -17122,6 +17127,15 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
+        // The rate the screen shows: the swap chain's present count grows with
+        // the frames frame generation made, so over the window it is the
+        // display's fps. Without frame generation it agrees with `fps`, and
+        // the caption keeps its old form.
+        let shown_fps = host().and_then(|host| host.present_counts()).map(|(count, _)| {
+            let shown = count.saturating_sub(self.present_count);
+            self.present_count = count;
+            f64::from(shown) / elapsed.as_secs_f64()
+        });
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
@@ -17691,7 +17705,7 @@ impl Meter {
         // | D draws" (fields split at '|'; run-auto/input-check/run-compare).
         let _ = ms;
         // (One relaxed load: pipelines queued or being made.)
-        let text = crate::shell::caption_for(caption, fps, draws, crate::pipeline::making());
+        let text = crate::shell::caption_for(caption, fps, draws, crate::pipeline::making(), shown_fps);
         let mut text: Vec<u16> = text.encode_utf16().collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,

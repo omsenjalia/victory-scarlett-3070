@@ -97,7 +97,9 @@ The first start translates every shader before the game appears (`COMPILING SHAD
 title, `WARMED UP` when done) and caches it in `%LOCALAPPDATA%\victory-scarlett\cache` (or `VICTORY_CACHE_DIR`).
 Later starts skip that. The graphics driver builds its own pipelines on the first session, so it stutters a
 little; later ones are smoother. Preparing ahead (`victory preload`) is one resumable step, remembered in the
-cache so it only runs again after a new `victory.exe` or a setting that changes the translation.
+cache so it only runs again after a new `victory.exe` or a setting that changes the translation. The window's
+title shows the rendered fps, the ms and the draws; with frame generation on, the rate the screen shows
+(generated frames included) appears between the fps and the ms.
 
 ### Saves
 
