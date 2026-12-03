@@ -460,11 +460,29 @@ impl Native {
     }
 }
 
+/// In the driver's seat the triggers come from the left stick's up and down alone
+/// (W and S), and the stick clicks the pitch is taken from are suppressed — the
+/// same remap the keyboard fallback applies, so MOUSE AND KEYBOARD plays the same
+/// car. On foot a pad state goes through unchanged.
+fn driver_remap(mut pad: PadState, driving: bool) -> PadState {
+    if !driving {
+        return pad;
+    }
+    let pitch = if pad.buttons & LEFT_STICK != 0 { 1.0 } else { 0.0 }
+        - if pad.buttons & RIGHT_STICK != 0 { 1.0 } else { 0.0 };
+    pad.left_trigger = (-pad.left_y).max(0.0);
+    pad.right_trigger = pad.left_y.max(0.0);
+    pad.left_y = pitch;
+    pad.buttons &= !(LEFT_STICK | RIGHT_STICK);
+    pad
+}
+
 fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
+    let driving = seat == VehicleSeat::Driver;
     // The legacy sampler recenters the cursor; raw-input aiming owns it in native mode.
     #[cfg(windows)]
     if !native_mouse_enabled() && let Some(state) = mnk::sample() {
-        return state;
+        return driver_remap(state, driving);
     }
     let on_key = |vk: u8| -> f32 {
         if keys.iter().any(|k| pad_key(k) == vk) {
@@ -474,17 +492,19 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
         }
     };
     let on = |control| on_key(fallback_key(control));
-    let driving = seat == VehicleSeat::Driver;
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
             !(driving && matches!(vk, 0xA0..=0xA3)) && on_key(vk) != 0.0
         })
         .fold(0, |all, (_, bit)| all | bit);
+    // In the driver's seat the triggers come from W and S alone: Z and C stay the
+    // triggers on foot only, and the stick clicks the pitch is taken from are
+    // suppressed while driving.
     let (left_trigger, right_trigger, left_y) = if driving {
         (
-            on(PadControl::LeftTrigger).max(on(PadControl::LeftStickDown)),
-            on(PadControl::RightTrigger).max(on(PadControl::LeftStickUp)),
+            on(PadControl::LeftStickDown),
+            on(PadControl::LeftStickUp),
             on_key(0xA0) - on_key(0xA2),
         )
     } else {
@@ -5030,6 +5050,31 @@ mod tests {
         assert_eq!(first.rt_override, Some(1.0));
         assert_eq!((ws.cx, ws.cy), (0.0, 0.0));
         assert!(ws.cursor_initialized);
+    }
+
+    /// A driver's seat remap of a MOUSE AND KEYBOARD pad: W/S drive alone (a Z or C
+    /// bound to the triggers does not), Shift/Ctrl become the pitch, their stick
+    /// clicks suppressed; on foot the pad goes through unchanged.
+    #[test]
+    fn driver_seat_remaps_the_mnk_pad_like_the_fallback() {
+        let w = PadState { left_y: 1.0, ..Default::default() };
+        let d = driver_remap(w, true);
+        assert_eq!(d.right_trigger, 1.0);
+        assert_eq!(d.left_trigger, 0.0);
+        assert_eq!(d.left_y, 0.0);
+        let s = driver_remap(PadState { left_y: -1.0, ..Default::default() }, true);
+        assert_eq!(s.left_trigger, 1.0);
+        assert_eq!(s.right_trigger, 0.0);
+        // Z on the left trigger does not reverse the car.
+        let z = driver_remap(PadState { left_trigger: 1.0, ..Default::default() }, true);
+        assert_eq!(z.left_trigger, 0.0);
+        // Shift is the pitch, and its stick click is suppressed.
+        let shift = driver_remap(PadState { buttons: LEFT_STICK, ..Default::default() }, true);
+        assert_eq!(shift.left_y, 1.0);
+        assert_eq!(shift.buttons, 0);
+        // On foot nothing changes.
+        let foot = PadState { left_trigger: 1.0, left_y: 1.0, buttons: LEFT_STICK, ..Default::default() };
+        assert_eq!(driver_remap(foot, false), foot);
     }
 
     #[test]

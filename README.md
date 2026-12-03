@@ -143,8 +143,9 @@ On the keyboard, while the window has focus:
 | `Up` | D-pad Up | `Down` | D-pad Down (`Left Alt`: switch wheel) |
 | `Left` | D-pad Left | `E`, `Right` | D-pad Right |
 
-When you are in the driver's seat, `W` and `S` become `RT` and `LT` and `Left Shift`/`Left Ctrl` become the
-left stick, so the car drives and the throttle does not fire a weapon. The mouse buttons work beside these:
+When you are in the driver's seat, `W` and `S` become `RT` and `LT` — forward and reverse are `W` and `S`
+only, `Z` and `C` stay the triggers on foot — and `Left Shift`/`Left Ctrl` become the left stick, so the car
+drives and the throttle does not fire a weapon. The mouse buttons work beside these:
 left click is `RT`, right click `LT`, middle click `R3`. This whole table is `bindings.ini`, editable in the
 game's F1 KEY BINDINGS list or in `%LOCALAPPDATA%\victory\bindings.ini`. There is no mouse look: upstream's
 mouse stick stays behind `VICTORY_MOUSE_CAPTURE=1`. A real pad (Xbox, or PlayStation with `-Pad playstation`)
