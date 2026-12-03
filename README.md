@@ -18,8 +18,8 @@ affiliated with or endorsed by the title's developer or publisher. Licensed GPL-
 
 ## Build
 
-Run this from a **x64 Native Tools Command Prompt for VS 2022**, or from any shell that has called
-`vcvars64.bat` — `link.exe` is not on a normal `PATH`:
+From a **x64 Native Tools Command Prompt for VS 2022**, or any shell that has called `vcvars64.bat` —
+`link.exe` is not on a normal `PATH`:
 
 ```bat
 cargo build --release --locked -p victory
@@ -37,28 +37,99 @@ cargo build --locked --profile diag -p victory --features diagnostics
 
 ## Run
 
-1. Vendor SDKs, once (they are never committed): `Get-NVIDIA-DLSS.cmd` and `Get-AMD-FSR.cmd`.
-2. Put your game folder's path on the first line of `game_dir.txt` (or set `VICTORY_GAME_DIR`).
-3. Double-click **`start.cmd`** and pick a mode, or pass one: `start.cmd 1`.
-   `start.cmd check` prints the paths, the settings and what would run, without starting anything.
+### Once
 
-The modes are Series S plus DLSS Quality / Performance / Balanced, with or without FSR 3 frame generation at 2x,
-and a plain one with neither. `scripts\play.ps1` is the only launcher (the nine earlier ones and their `.cmd`
-wrappers are merged into it). It takes `-Preset fg|plain|scarlett|safe`, `-Console series-x`, `-Dlss off|dlaa|
-quality|balanced|performance`, `-FrameGen`/`-NoFrameGen`, `-FrameGenX 2..6`, `-FgType fsr|dlss`, `-Hooks`,
-`-RayTracing`, `-ProbeRays`, `-FacesFix`, `-Fps`, `-AutoA <seconds>`, `-Prewarm auto|yes|no`, `-OnlyPrewarm`,
-`-ClearShaders`, `-Check` and `-Set NAME=VALUE` (also reachable from `start.cmd`, after the mode). Preparing the
-shaders and pipelines ahead is one resumable step (`victory preload`), remembered in the cache so it only runs
-again after a new `victory.exe` or a setting that changes the translation.
+- **Vendor SDKs:** pick **D** in the `start.cmd` menu, or run `Get-NVIDIA-DLSS.cmd` and `Get-AMD-FSR.cmd` by
+  hand. The first start also fetches them by itself when they are missing. They come from NVIDIA's and AMD's
+  own GitHub, are never committed, and are not needed to build.
+- **Game folder:** `start.cmd 1 "D:\MyDump"` the first time (remembered in `game-folder.txt`), or put the path
+  on the first line of `game_dir.txt`, or set `VICTORY_GAME_DIR`.
+
+### Every start
+
+Double-click **`start.cmd`**, or pass a mode straight away:
+
+```bat
+start.cmd 1                 start with mode 1
+start.cmd check             paths, files, settings; nothing starts
+start.cmd prewarm           prepare shaders and pipelines, then stop
+start.cmd shaders           translate every shader, then stop
+start.cmd pipelines         build every known pipeline, then stop
+start.cmd all               every shader and every pipeline, then stop
+start.cmd pads              show the controllers the game would read
+```
+
+The menu:
+
+| Key | Mode |
+|---|---|
+| `1` | Series S, DLSS Quality, FSR 3 frame generation 2x (recommended) |
+| `2` | Series S, DLSS Quality, no frame generation |
+| `3` | Series S, DLSS Performance, FSR 3 frame generation 2x (more FPS) |
+| `4` | Series S, DLSS Balanced, FSR 3 frame generation 2x |
+| `5` | Series X, DLSS Quality, FSR 3 frame generation 2x (better picture) |
+| `6` | no DLSS, no frame generation (plain) |
+| `X` `P` `N` | controllers: Xbox only (default) / PlayStation too / none |
+| `S` `W` `A` `E` | prepare: every shader / every pipeline / both / automatic |
+| `C` `D` | check paths and settings / download the SDKs |
+
+Anything after the mode is handed to `scripts\play.ps1` unchanged, so its switches work here too —
+`start.cmd 1 -RayTracing -Hooks`, `start.cmd 2 -Set VICTORY_LOG=debug`.
+
+### Controllers
+
+A pad is a device of its own: the keyboard is never touched, and only stands in while no pad is connected.
+Xbox pads work out of the box (XInput). PlayStation pads come as a starting argument:
+
+| `-Pad` | What |
+|---|---|
+| `auto` | Xbox pads from XInput; the keyboard stands in when none is connected (default) |
+| `xbox` | Xbox pads only |
+| `playstation` or `ps` | DualSense, DualSense Edge and DualShock 4, read from HID beside the Xbox pads |
+| `off` | no pads at all |
+| `gameinput` | Xbox pads through Microsoft's GameInput runtime |
+
+`start.cmd pads` (or `.\scripts\play.ps1 -Pads`) shows what is connected and, live, what each pad sends.
+
+### The first start
 
 The first start translates every shader before the game appears (`COMPILING SHADERS (n left)` in the window
 title, `WARMED UP` when done) and caches it in `%LOCALAPPDATA%\victory-scarlett\cache` (or `VICTORY_CACHE_DIR`).
 Later starts skip that. The graphics driver builds its own pipelines on the first session, so it stutters a
-little; later ones are smoother.
+little; later ones are smoother. Preparing ahead (`victory preload`) is one resumable step, remembered in the
+cache so it only runs again after a new `victory.exe` or a setting that changes the translation.
+
+### Saves
+
+Saves live in `%LOCALAPPDATA%\victory-scarlett\data` (`-Data`, or `VICTORY_DATA_DIR`, to put them somewhere
+else); the shader and pipeline cache in `%LOCALAPPDATA%\victory-scarlett\cache`, or — started with
+`start.cmd` — in `victory-cache-scarlett-3070-fg` beside the repository. Every launcher keeps its own saves:
+upstream VIctory, another checkout or KLBF Lab write to their own folders (for example
+`%LOCALAPPDATA%\victory\data`), and nothing here reads those. To carry a save across, copy its `saves` folder
+into this one, or start once with `-Data "C:\...\that launcher's data folder"`.
+
+### Every switch
+
+`scripts\play.ps1` is the one launcher (the nine earlier ones and their `.cmd` wrappers are merged into it).
+The switches that matter most:
+
+| Switch | What |
+|---|---|
+| `-Preset fg\|plain\|scarlett\|safe` | the 8 GB set, the same without DLSS or frame generation, the Scarlett branch's set, or the cautious set |
+| `-Console series-s\|series-x` | which console's timings and limits |
+| `-Dlss off\|dlaa\|quality\|balanced\|performance` | DLSS Super Resolution mode |
+| `-FrameGen` / `-NoFrameGen`, `-FrameGenX 2..6`, `-FgType fsr\|dlss` | frame generation, and how many frames per one rendered |
+| `-Pad auto\|xbox\|playstation\|off\|gameinput` | controllers (see above) |
+| `-RayTracing`, `-ProbeRays` | the title's ray tracing, or its light probes |
+| `-Hooks`, `-FacesFix` | the memory hooks, the face-mesh relocation pass |
+| `-Res auto\|native\|720\|1080to1440\|1440\|4k`, `-Fps`, `-AutoA <seconds>` | resolution, frame cap, unattended start screens |
+| `-Prewarm auto\|yes\|no`, `-OnlyPrewarm`, `-ClearShaders`, `-Shaders`, `-AllPipelines` | preparing the caches |
+| `-Check`, `-Pads` | look, do not start |
+| `-Set NAME=VALUE`, `-More @{...}`, `-Cache`, `-Data`, `-Build`, `-Victory` | overrides and paths |
 
 ## Controls
 
-A gamepad works. On the keyboard, while the window has focus:
+On the keyboard, while the window has focus:
 
 | Key | Pad | Key | Pad |
 |---|---|---|---|
@@ -74,7 +145,8 @@ A gamepad works. On the keyboard, while the window has focus:
 
 When you are in the driver's seat, `W` and `S` become `RT` and `LT` and `Left Shift`/`Left Ctrl` become the
 left stick, so the car drives and the throttle does not fire a weapon. There is no mouse look: upstream's mouse
-stick stays behind `VICTORY_MOUSE_CAPTURE=1`.
+stick stays behind `VICTORY_MOUSE_CAPTURE=1`. A real pad (Xbox, or PlayStation with `-Pad playstation`) is its
+own device and needs none of this.
 
 ## What this build adds
 
@@ -103,11 +175,25 @@ setting by hand.
 - Ray tracing works (`-RayTracing`) but costs too much to play with on 8 GB.
 - Without the launcher's shader preparation on an empty cache, a first run can show missing or black faces.
 
+## Removing it
+
+No uninstaller needed: the layer never changes your game files 🙂 to remove it:
+
+1️⃣ Close the game, then delete the `victory-scarlett-3070-fg` folder (and its desktop shortcut, if you made
+    one). Your dump folder is not touched, so the game itself stays exactly as it was.
+2️⃣ Delete `%LOCALAPPDATA%\victory-scarlett` in your user folder: the saves (in `data`) and the logs, and the
+    shader cache too (in `cache`) when you started without `start.cmd`. ⚠️ your save games are in there as
+    well — copy them out first if you want to keep them.
+3️⃣ The shader cache when started with `start.cmd` lives in `victory-cache-scarlett-3070-fg` beside the
+    repository folder, or wherever `VICTORY_CACHE_DIR` points — delete that folder too.
+
+That's all! Thanks for giving it a try, and if you tell us what didn't work for you, we'd love to fix it 💜
+
 ## Layout
 
 | Path | What |
 |---|---|
-| `apps/victory` | the CLI: `run`, `play`, `shaders`, `warm`, `census`, `inspect`, `translate` |
+| `apps/victory` | the CLI: `run`, `play`, `shaders`, `warm`, `preload`, `census`, `inspect`, `translate`, `pads`, `get-*` |
 | `crates/victory-loader` | map the title, bind its imports, start it, crash reporter |
 | `crates/victory-hle` | the console API surface (one module per DLL) and the input devices |
 | `crates/victory-gpu` | host D3D12, the present path, Streamline/DLSS and FSR 3 |

@@ -1,83 +1,186 @@
 @echo off
 rem victory-scarlett-3070: one entry point, every mode.
 rem
-rem   start.cmd                  the menu
-rem   start.cmd 1 .. 6           a mode directly
-rem   start.cmd check            paths, files, settings; nothing starts
-rem   start.cmd prewarm          prepare shaders and pipelines, then stop
-rem   start.cmd 1 "D:\MyDump"    a mode, with the game folder the first time
+rem   start.cmd                       the menu
+rem   start.cmd 1 .. 6                a mode directly
+rem   start.cmd check                 paths, files, settings; nothing starts
+rem   start.cmd prewarm               prepare shaders and pipelines, then stop
+rem   start.cmd shaders               translate every shader, then stop
+rem   start.cmd pipelines             build every known pipeline, then stop
+rem   start.cmd all                   every shader and every pipeline, then stop
+rem   start.cmd pads                  show the controllers the game would read
+rem   start.cmd 1 "D:\MyDump"         a mode, with the game folder the first time
+rem
+rem Controllers, as a starting argument (the keyboard is never touched: a pad is
+rem a device of its own, and the keyboard only stands in while no pad is
+rem connected):
+rem
+rem   start.cmd 1 -Pad playstation    DualSense / DualShock 4 beside the Xbox pads
+rem   start.cmd 1 -Pad xbox           Xbox pads only (the default)
+rem   start.cmd 1 -Pad off            no pads at all
+rem   start.cmd 1 -Pad gameinput      Xbox pads through Microsoft's GameInput
 rem
 rem Anything after the mode is handed to scripts\play.ps1 unchanged, so the
 rem switches there work here too, for example:
 rem   start.cmd 1 -RayTracing -Hooks
 rem   start.cmd 2 -Set VICTORY_LOG=debug
 rem   start.cmd 1 -Preset scarlett -Console series-x
+rem
+rem The menu is drawn with the console's own box characters and, where the
+rem console takes them, ANSI colours; an old console window gets the same menu
+rem in plain text.
 setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
 
 set "PS1=%~dp0scripts\play.ps1"
 if not exist "%PS1%" (
-  echo Not found: %PS1%
-  pause
-  exit /b 1
+    echo Not found: %PS1%
+    pause
+    exit /b 1
 )
 set "PSH=powershell"
 where pwsh >nul 2>nul && set "PSH=pwsh"
 
-rem Vendor DLLs: shared from VIctory-NVIDIA when it sits beside this folder.
-rem pushd/popd turns the "..\" paths into clean absolute paths.
-if not defined VICTORY_FIDELITYFX_DIR set "VICTORY_FIDELITYFX_DIR=%~dp0..\VIctory-NVIDIA\amd-sdk\FidelityFX\bin"
-if not defined VICTORY_STREAMLINE_DIR set "VICTORY_STREAMLINE_DIR=%~dp0..\VIctory-NVIDIA\nvidia-sdk\Streamline\bin\x64"
-if not defined VICTORY_CACHE_DIR     set "VICTORY_CACHE_DIR=%~dp0..\victory-cache-scarlett-3070-fg"
-
-rem Take the mode from the first argument, and keep EVERYTHING after it
-rem exactly as typed (%* keeps "=" signs, quotes and more than 9 arguments).
-set "PICK=%~1"
-set "REST="
-if defined PICK (
-  set "ALL=%*"
-  set "REST=!ALL:*%~1=!"
+rem Colours. Windows Terminal (and a console whose VirtualTerminalLevel is on)
+rem take the ANSI codes; an old console window gets the same menu without them.
+set "ESC="
+for /F %%a in ('echo prompt $E ^| cmd') do set "ESC=%%a"
+set "COLOUR=yes"
+if not defined ESC set "COLOUR=no"
+if not defined WT_SESSION if not defined TERM_PROGRAM if "%COLOUR%"=="yes" (
+    reg query "HKCU\Console" /v VirtualTerminalLevel 2>nul | findstr /i "0x1" >nul || set "COLOUR=no"
+)
+if "%COLOUR%"=="yes" (
+    set "R=%ESC%[91m"
+    set "G=%ESC%[92m"
+    set "Y=%ESC%[93m"
+    set "C=%ESC%[96m"
+    set "W=%ESC%[97m"
+    set "D=%ESC%[90m"
+    set "B=%ESC%[1m"
+    set "Z=%ESC%[0m"
+) else (
+    set "R="
+    set "G="
+    set "Y="
+    set "C="
+    set "W="
+    set "D="
+    set "B="
+    set "Z="
 )
 
-if /i "%PICK%"=="check"   goto :check
-if /i "%PICK%"=="prewarm" goto :prewarm
-if not "%PICK%"=="" goto :run
+rem Vendor DLLs: this folder's own copies first (where the get-*.ps1 scripts put
+rem them), then the shared VIctory-NVIDIA folder beside this one. A folder is
+rem only named when it really has the files, so a wrong setting cannot hide the
+rem files, and the launcher never downloads what is already here.
+if not defined VICTORY_STREAMLINE_DIR if exist "%~dp0nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" set "VICTORY_STREAMLINE_DIR=%~dp0nvidia-sdk\Streamline\bin\x64"
+if not defined VICTORY_STREAMLINE_DIR if exist "%~dp0..\VIctory-NVIDIA\nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" set "VICTORY_STREAMLINE_DIR=%~dp0..\VIctory-NVIDIA\nvidia-sdk\Streamline\bin\x64"
+if not defined VICTORY_FIDELITYFX_DIR if exist "%~dp0amd-sdk\FidelityFX\bin\amd_fidelityfx_framegeneration_dx12.dll" set "VICTORY_FIDELITYFX_DIR=%~dp0amd-sdk\FidelityFX\bin"
+if not defined VICTORY_FIDELITYFX_DIR if exist "%~dp0..\VIctory-NVIDIA\amd-sdk\FidelityFX\bin\amd_fidelityfx_framegeneration_dx12.dll" set "VICTORY_FIDELITYFX_DIR=%~dp0..\VIctory-NVIDIA\amd-sdk\FidelityFX\bin"
+if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%~dp0..\victory-cache-scarlett-3070-fg"
 
+rem What the status bar of the menu says about this checkout. Each value is a
+rem fixed number of columns wide, so the box around the menu stays straight.
+set "STEXE=%R%exe missing  %Z%"
+if exist "%~dp0target\release\victory.exe" set "STEXE=%G%exe ready    %Z%"
+set "STSDK=%R%sdk missing   %Z%"
+if defined VICTORY_STREAMLINE_DIR if not defined VICTORY_FIDELITYFX_DIR set "STSDK=%Y%sdk nvidia    %Z%"
+if not defined VICTORY_STREAMLINE_DIR if defined VICTORY_FIDELITYFX_DIR set "STSDK=%Y%sdk amd       %Z%"
+if defined VICTORY_STREAMLINE_DIR if defined VICTORY_FIDELITYFX_DIR set "STSDK=%G%sdk ready     %Z%"
+set "PADVAL=xbox"
+set "PADTXT=%D%pads xbox       %Z%"
+
+rem Take the mode from the first argument, and keep EVERYTHING after it exactly
+rem as typed (%* keeps "=" signs, quotes and more than 9 arguments).
+set "PICK=%~1"
+set "REST="
+set "FROMMENU="
+if defined PICK (
+    set "ALL=%*"
+    set "REST=!ALL:*%~1=!"
+)
+if defined PICK goto :dispatch
+
+rem ------------------------------------------------------------------ the menu
 :menu
+set "FROMMENU=1"
+title VICTORY - victory-scarlett-3070-fg
 cls
-echo ================================================================
-echo   GTA VI - victory-scarlett-3070
-echo   DLSS Super Resolution + AMD FSR 3 Frame Generation
-echo ================================================================
-echo   1. Series S + DLSS Quality + FSR 3 FG 2x     (recommended)
-echo   2. Series S + DLSS Quality, no frame generation
-echo   3. Series S + DLSS Performance + FSR 3 FG 2x (more FPS)
-echo   4. Series S + DLSS Balanced + FSR 3 FG 2x
-echo   5. Series X + DLSS Quality + FSR 3 FG 2x     (better picture)
-echo   6. No DLSS, no frame generation              (plain)
-echo   C. Check paths and settings, start nothing
-echo   P. Prepare shaders and pipelines only
-echo   Q. Quit
 echo.
-choice /c 123456CPQ /n /m "Choose 1-6, C, P or Q: "
-if errorlevel 9 goto :end
-if errorlevel 8 goto :prewarm
-if errorlevel 7 goto :check
+echo %C%ษออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออป%Z%
+echo %C%บ%Z% %W%%B%VICTORY%Z%%D% - victory-scarlett-3070-fg%Z%                                   %C%บ%Z%
+echo %C%บ%Z% %D%DLSS Super Resolution  +  AMD FSR 3 Frame Generation%Z%                 %C%บ%Z%
+echo %C%ฬออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออน%Z%
+echo %C%บ%Z% %STEXE% ๚ %STSDK% ๚ %PADTXT%                    %C%บ%Z%
+echo %C%ฬออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออน%Z%
+echo %C%บ%Z% %Y%PLAY%Z%                                                                 %C%บ%Z%
+echo %C%บ%Z%   %C%1%Z%  Series S  DLSS Quality     + FSR 3 FG 2x            %G%recommended%Z% %C%บ%Z%
+echo %C%บ%Z%   %C%2%Z%  Series S  DLSS Quality     no frame generation                  %C%บ%Z%
+echo %C%บ%Z%   %C%3%Z%  Series S  DLSS Performance + FSR 3 FG 2x               %G%more FPS%Z% %C%บ%Z%
+echo %C%บ%Z%   %C%4%Z%  Series S  DLSS Balanced    + FSR 3 FG 2x                        %C%บ%Z%
+echo %C%บ%Z%   %C%5%Z%  Series X  DLSS Quality     + FSR 3 FG 2x         %G%better picture%Z% %C%บ%Z%
+echo %C%บ%Z%   %C%6%Z%  no DLSS, no frame generation                              %G%plain%Z% %C%บ%Z%
+echo %C%ฬออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออน%Z%
+echo %C%บ%Z% %Y%CONTROLLERS%Z%  %D%(the keyboard is never touched)%Z%                         %C%บ%Z%
+echo %C%บ%Z%   %C%X%Z%  Xbox pads only %D%(default)%Z%       %C%P%Z%  PlayStation pads too          %C%บ%Z%
+echo %C%บ%Z%   %C%N%Z%  no pads, keyboard only         %C%G%Z%  show what is connected        %C%บ%Z%
+echo %C%ฬออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออน%Z%
+echo %C%บ%Z% %Y%PREPARE%Z%  %D%(before playing; resumable)%Z%                                 %C%บ%Z%
+echo %C%บ%Z%   %C%S%Z%  translate every shader         %C%W%Z%  build every known pipeline    %C%บ%Z%
+echo %C%บ%Z%   %C%A%Z%  both of the above              %C%E%Z%  prepare, automatic            %C%บ%Z%
+echo %C%ฬออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออน%Z%
+echo %C%บ%Z% %Y%TOOLS%Z%                                                                %C%บ%Z%
+echo %C%บ%Z%   %C%C%Z%  check paths and settings       %C%D%Z%  download NVIDIA / AMD / D3D12 %C%บ%Z%
+echo %C%บ%Z%   %C%Q%Z%  quit                                                            %C%บ%Z%
+echo %C%ศออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออออผ%Z%
+
+choice /c 123456XPNGSWAECDQ /n /m " Choose: "
+if errorlevel 17 goto :end
+if errorlevel 16 goto :download
+if errorlevel 15 goto :check
+if errorlevel 14 (set "PICK=prewarm" & goto :dispatch)
+if errorlevel 13 (set "PICK=all" & goto :dispatch)
+if errorlevel 12 (set "PICK=pipelines" & goto :dispatch)
+if errorlevel 11 (set "PICK=shaders" & goto :dispatch)
+if errorlevel 10 (set "PICK=pads" & goto :dispatch)
+if errorlevel 9 (set "PADVAL=off" & set "PADTXT=%D%pads off        %Z%" & goto :menu)
+if errorlevel 8 (set "PADVAL=playstation" & set "PADTXT=%D%pads playstation%Z%" & goto :menu)
+if errorlevel 7 (set "PADVAL=xbox" & set "PADTXT=%D%pads xbox       %Z%" & goto :menu)
 if errorlevel 6 (set "PICK=6" & goto :run)
 if errorlevel 5 (set "PICK=5" & goto :run)
 if errorlevel 4 (set "PICK=4" & goto :run)
 if errorlevel 3 (set "PICK=3" & goto :run)
 if errorlevel 2 (set "PICK=2" & goto :run)
-set "PICK=1"
+if errorlevel 1 (set "PICK=1" & goto :run)
+goto :menu
 
+rem ------------------------------------------------------ a mode, or a keyword
+:dispatch
+if /i "%PICK%"=="check"     goto :check
+if /i "%PICK%"=="prewarm"   goto :prewarm
+if /i "%PICK%"=="shaders"   goto :shaders
+if /i "%PICK%"=="pipelines" goto :pipelines
+if /i "%PICK%"=="all"       goto :all
+if /i "%PICK%"=="pads"      goto :pads
+
+rem The pad picked in the menu (or the default) goes with the mode, unless the
+rem arguments after the mode already say -Pad themselves.
 :run
-if "%PICK%"=="1" %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Preset fg -Console series-s -Dlss quality -FrameGen !REST! & goto :after
-if "%PICK%"=="2" %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Preset fg -Console series-s -Dlss quality -NoFrameGen !REST! & goto :after
-if "%PICK%"=="3" %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Preset fg -Console series-s -Dlss performance -FrameGen !REST! & goto :after
-if "%PICK%"=="4" %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Preset fg -Console series-s -Dlss balanced -FrameGen !REST! & goto :after
-if "%PICK%"=="5" %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Preset fg -Console series-x -Dlss quality -FrameGen !REST! & goto :after
-if "%PICK%"=="6" %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Preset plain -Dlss off -NoFrameGen !REST! & goto :after
-echo Unknown mode "%PICK%". Use 1-6, check, or prewarm.
+set "PADARG="
+if not "%PADVAL%"=="xbox" (
+    set "HAVEPAD="
+    if not "!REST!"=="" if not "!REST:-Pad=!"=="!REST!" set "HAVEPAD=1"
+    if not defined HAVEPAD set "PADARG=-Pad %PADVAL%"
+)
+
+if "%PICK%"=="1" %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Preset fg -Console series-s -Dlss quality -FrameGen !PADARG! !REST! & goto :after
+if "%PICK%"=="2" %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Preset fg -Console series-s -Dlss quality -NoFrameGen !PADARG! !REST! & goto :after
+if "%PICK%"=="3" %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Preset fg -Console series-s -Dlss performance -FrameGen !PADARG! !REST! & goto :after
+if "%PICK%"=="4" %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Preset fg -Console series-s -Dlss balanced -FrameGen !PADARG! !REST! & goto :after
+if "%PICK%"=="5" %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Preset fg -Console series-x -Dlss quality -FrameGen !PADARG! !REST! & goto :after
+if "%PICK%"=="6" %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Preset plain -Dlss off -NoFrameGen !PADARG! !REST! & goto :after
+echo   %R%Unknown mode "%PICK%". Use 1-6, check, prewarm, shaders, pipelines, all or pads.%Z%
 exit /b 1
 
 :check
@@ -88,7 +191,45 @@ goto :after
 %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -OnlyPrewarm -Prewarm yes !REST!
 goto :after
 
+:shaders
+%PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -OnlyPrewarm -Shaders !REST!
+goto :after
+
+:pipelines
+%PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -OnlyPrewarm -AllPipelines !REST!
+goto :after
+
+:all
+%PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -OnlyPrewarm -Shaders -AllPipelines !REST!
+goto :after
+
+:pads
+%PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Pads !REST!
+goto :after
+
+:download
+echo.
+echo   %C%NVIDIA DLSS (about 70 MB), from NVIDIA's own GitHub...%Z%
+%PSH% -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\get-nvidia-sdks.ps1"
+echo.
+echo   %C%AMD FSR 3 (about 30 MB), from AMD's own GitHub...%Z%
+%PSH% -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\get-amd-fsr.ps1"
+echo.
+echo   %C%Microsoft's D3D12 Agility SDK (about 22 MB), from nuget.org...%Z%
+%PSH% -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\get-d3d12.ps1" -To "%~dp0target\release\D3D12"
+echo.
+echo   %G%Done. The files are used from the next start.%Z%
+echo.
+pause
+goto :menu
+
 :after
-if errorlevel 1 pause
+if errorlevel 1 (
+    echo.
+    echo   %R%It ended with code !errorlevel!. The log of the run is in runs\.%Z%
+    echo.
+    pause
+)
+if defined FROMMENU goto :menu
 :end
 endlocal

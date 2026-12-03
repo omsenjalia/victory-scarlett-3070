@@ -16,6 +16,9 @@
 #   .\scripts\play.ps1 -Preset plain -NoFrameGen -Dlss off
 #   .\scripts\play.ps1 -RayTracing -Hooks -AutoA 8
 #   .\scripts\play.ps1 -OnlyPrewarm
+#   .\scripts\play.ps1 -OnlyPrewarm -Shaders -AllPipelines
+#   .\scripts\play.ps1 -Pad playstation
+#   .\scripts\play.ps1 -Pads
 #   .\scripts\play.ps1 -Check
 #   .\scripts\play.ps1 -Set VICTORY_LOG=debug,VICTORY_MENU_FILE=0
 #
@@ -59,6 +62,27 @@
 # -NoD3d12     skip automatic D3D12 Agility SDK download (default: auto if missing)
 # -ForceD3d12  force D3D12 download even if files exist
 #
+# The NVIDIA and AMD files are looked for, in this order: what VICTORY_STREAMLINE_DIR
+# and VICTORY_FIDELITYFX_DIR already say (only when the one file that matters is
+# really in the folder), this repository's own nvidia-sdk\ and amd-sdk\ (where the
+# get-*.ps1 scripts put them), then the shared VIctory-NVIDIA folder beside this
+# one. A folder without the file does not count, so a stale or wrong VICTORY_*_DIR
+# cannot hide files that are really there, and a download is never asked for twice.
+#
+# -Pad       auto (default: Xbox pads from XInput, the keyboard stands in when none
+#            is connected), xbox, playstation (or ps: DualSense and DualShock 4 read
+#            from HID beside XInput's pads), both (the same), off (no pads at all),
+#            gameinput (XInput through Microsoft's GameInput runtime). Keyboard play
+#            is never touched: a pad is a device of its own, and the keyboard only
+#            stands in while no pad is connected.
+# -Shaders   translate every shader into the cache first (`victory shaders`), not
+#            only the ones earlier runs drew with.
+# -AllPipelines
+#            build every known pipeline, not only the ones earlier runs drew with
+#            (`victory warm`). Combine with -OnlyPrewarm to prepare and stop.
+# -Pads      show the pads the game would read and, live, what each one sends, then
+#            stop (`victory pads`). Needs no game folder.
+#
 # Run it from a normal window, not as administrator: the graphics driver keeps
 # its shader cache per user. Every run writes runs\play-<stamp>.log.
 [CmdletBinding()]
@@ -97,7 +121,11 @@ param(
     [switch]$NoSdks,
     [switch]$ForceSdks,
     [switch]$NoD3d12,
-    [switch]$ForceD3d12
+    [switch]$ForceD3d12,
+    [ValidateSet('auto', 'xbox', 'playstation', 'ps', 'both', 'off', 'gameinput')][string]$Pad = 'auto',
+    [switch]$Shaders,
+    [switch]$AllPipelines,
+    [switch]$Pads
 )
 
 $ErrorActionPreference = 'Stop'
@@ -131,14 +159,14 @@ foreach ($candidate in $given) {
         break
     }
 }
-if (-not $gameDir) {
+if (-not $gameDir -and -not $Pads) {
     Say 'The title was not found. Say where your dump is once:' Red
     Say '  start.cmd 1 "D:\Games\MyDump"        (the folder with game_scarlett_master.exe)' Cyan
     Say 'or put that folder on the first line of game_dir.txt next to start.cmd.' Cyan
     exit 1
 }
-$gameExe = Join-Path $gameDir 'game_scarlett_master.exe'
-Set-Content -LiteralPath $remembered -Value $gameDir -Encoding utf8
+$gameExe = if ($gameDir) { Join-Path $gameDir 'game_scarlett_master.exe' } else { '' }
+if ($gameDir) { Set-Content -LiteralPath $remembered -Value $gameDir -Encoding utf8 }
 
 # --- build victory.exe when it is missing ----------------------------------
 
@@ -192,29 +220,88 @@ if (-not (Test-Path -LiteralPath $Victory -PathType Leaf)) {
 }
 $victory = (Resolve-Path -LiteralPath $Victory).ProviderPath
 
+# `victory pads`: which pads the game would read, and what each one sends. It
+# needs no game folder, so it stops here, before everything the game needs.
+if ($Pads) {
+    Say 'XInput pads are read first; PlayStation pads (with -Pad playstation) and other HID' Cyan
+    Say 'pads come from HID beside them. Press the buttons on a pad to see them here.' Cyan
+    & $victory pads
+    exit $LASTEXITCODE
+}
+
 # --- vendor SDKs when they are missing -------------------------------------
 
-if (-not $NoSdks) {
-    $nvidiaSl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { Join-Path (Split-Path -Parent $repo) 'VIctory-NVIDIA\nvidia-sdk\Streamline\bin\x64' }
-    if (-not (Test-Path -LiteralPath (Join-Path $nvidiaSl 'sl.interposer.dll')) -or $ForceSdks) {
-        Say 'NVIDIA Streamline / DLSS SDK not found; downloading...' Cyan
-        & (Join-Path $repo 'scripts\get-nvidia-sdks.ps1')
-        if ($LASTEXITCODE -ne 0) { Say 'NVIDIA SDK download failed; DLSS stays off.' Yellow }
+# Where the files can be, in the order tried: what VICTORY_STREAMLINE_DIR and
+# VICTORY_FIDELITYFX_DIR already say (only when the one file that matters is
+# really in the folder), this repository's own nvidia-sdk\ and amd-sdk\ (where
+# the get-*.ps1 scripts put them), then the shared VIctory-NVIDIA folder beside
+# this one. A folder without the file does not count, so a stale or wrong
+# VICTORY_*_DIR cannot hide files that are really there.
+function Find-SdkDir([string[]]$dirs, [string]$probe) {
+    foreach ($d in $dirs) {
+        if (-not $d) { continue }
+        # A stale setting can name a drive this PC does not have; Join-Path
+        # would rather say so than give back a path.
+        $p = Join-Path -Path $d -ChildPath $probe -ErrorAction SilentlyContinue
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) {
+            return (Resolve-Path -LiteralPath $d -ErrorAction SilentlyContinue).ProviderPath
+        }
     }
-    $amdFx = if ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else { Join-Path (Split-Path -Parent $repo) 'VIctory-NVIDIA\amd-sdk\FidelityFX\bin' }
-    if (-not (Test-Path -LiteralPath (Join-Path $amdFx 'amd_fidelityfx_framegeneration_dx12.dll')) -or $ForceSdks) {
-        Say 'AMD FidelityFX / FSR 3 SDK not found; downloading...' Cyan
-        & (Join-Path $repo 'scripts\get-amd-fsr.ps1')
-        if ($LASTEXITCODE -ne 0) { Say 'AMD SDK download failed; frame generation stays off.' Yellow }
-    }
+    return ''
 }
+$slDirs = @($env:VICTORY_STREAMLINE_DIR,
+            (Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'),
+            (Join-Path (Split-Path -Parent $repo) 'VIctory-NVIDIA\nvidia-sdk\Streamline\bin\x64'))
+$fxDirs = @($env:VICTORY_FIDELITYFX_DIR,
+            (Join-Path $repo 'amd-sdk\FidelityFX\bin'),
+            (Join-Path (Split-Path -Parent $repo) 'VIctory-NVIDIA\amd-sdk\FidelityFX\bin'))
+$slDir = Find-SdkDir $slDirs 'sl.interposer.dll'
+$fxDir = Find-SdkDir $fxDirs 'amd_fidelityfx_framegeneration_dx12.dll'
+
+if (-not $NoSdks -and ($ForceSdks -or -not $slDir)) {
+    Say 'NVIDIA Streamline / DLSS not found; downloading (about 70 MB)...' Cyan
+    try {
+        & (Join-Path $repo 'scripts\get-nvidia-sdks.ps1')
+    } catch {
+        Say "  the download did not finish: $($_.Exception.Message)" Yellow
+    }
+    # Judge by the files, not by an exit code: the download script's last native
+    # command is not always the download itself.
+    $slDir = Find-SdkDir $slDirs 'sl.interposer.dll'
+    if ($slDir) { Say 'NVIDIA DLSS files are in place.' Green }
+    else { Say 'NVIDIA SDK download failed; DLSS stays off. Try scripts\get-nvidia-sdks.ps1 by hand.' Yellow }
+}
+if (-not $NoSdks -and ($ForceSdks -or -not $fxDir)) {
+    Say 'AMD FidelityFX / FSR 3 not found; downloading (about 30 MB)...' Cyan
+    try {
+        & (Join-Path $repo 'scripts\get-amd-fsr.ps1')
+    } catch {
+        Say "  the download did not finish: $($_.Exception.Message)" Yellow
+    }
+    $fxDir = Find-SdkDir $fxDirs 'amd_fidelityfx_framegeneration_dx12.dll'
+    if ($fxDir) { Say 'AMD FSR 3 files are in place.' Green }
+    else { Say 'AMD SDK download failed; frame generation stays off. Try scripts\get-amd-fsr.ps1 by hand.' Yellow }
+}
+
+# The layer reads these two itself: give it the folder that really has the
+# files, and take a stale or wrong one away.
+if ($slDir) { $env:VICTORY_STREAMLINE_DIR = $slDir }
+else { Remove-Item Env:VICTORY_STREAMLINE_DIR -ErrorAction SilentlyContinue }
+if ($fxDir) { $env:VICTORY_FIDELITYFX_DIR = $fxDir }
+else { Remove-Item Env:VICTORY_FIDELITYFX_DIR -ErrorAction SilentlyContinue }
 
 if (-not $NoD3d12) {
     $d3d12Dir = Join-Path $repo "target\$Build\D3D12"
     if (-not (Test-Path -LiteralPath (Join-Path $d3d12Dir 'D3D12Core.dll')) -or $ForceD3d12) {
         Say 'D3D12 Agility SDK not found; downloading...' Cyan
-        & (Join-Path $repo 'scripts\get-d3d12.ps1') -To $d3d12Dir
-        if ($LASTEXITCODE -ne 0) { Say 'D3D12 download failed; the game may close on Windows 10.' Yellow }
+        try {
+            & (Join-Path $repo 'scripts\get-d3d12.ps1') -To $d3d12Dir
+        } catch {
+            Say "  the download did not finish: $($_.Exception.Message)" Yellow
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $d3d12Dir 'D3D12Core.dll'))) {
+            Say 'D3D12 download failed; the game may close on Windows 10.' Yellow
+        }
     }
 }
 
@@ -372,31 +459,30 @@ $fgOn = if ($NoFrameGen) { $false } elseif ($FrameGen) { $true } else { $Preset 
 $dlssMode = if ($PSBoundParameters.ContainsKey('Dlss')) { $Dlss } elseif ($Preset -eq 'fg') { 'quality' } else { 'off' }
 
 if ($dlssMode -ne 'off') {
-    $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { Join-Path (Split-Path -Parent $repo) 'VIctory-NVIDIA\nvidia-sdk\Streamline\bin\x64' }
-    if (Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll')) {
+    if ($slDir) {
         $settings['VICTORY_DLSS'] = '1'
         $settings['VICTORY_DLSS_MODE'] = $dlssMode
-        $settings['VICTORY_STREAMLINE_DIR'] = (Resolve-Path -LiteralPath $sl).ProviderPath
+        $settings['VICTORY_STREAMLINE_DIR'] = $slDir
         if ($fgOn -and $FgType -ne 'fsr') {
             $settings['VICTORY_FRAMEGEN'] = '1'
             $settings['VICTORY_FRAMEGEN_X'] = "$FrameGenX"
         }
     } else {
-        Say "No NVIDIA Streamline files in ${sl}: running without DLSS." Yellow
+        Say 'No NVIDIA Streamline files: running without DLSS. start.cmd D, or' Yellow
+        Say 'scripts\get-nvidia-sdks.ps1, gets them.' Yellow
         $dlssMode = 'off'
     }
 }
 
 if ($fgOn -and $FgType -ne 'dlss') {
-    $fx = if ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else { Join-Path (Split-Path -Parent $repo) 'VIctory-NVIDIA\amd-sdk\FidelityFX\bin' }
-    if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
-    if (Test-Path -LiteralPath (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')) {
+    if ($fxDir) {
         $settings['VICTORY_FSR_FRAMEGEN'] = '1'
-        $settings['VICTORY_FIDELITYFX_DIR'] = $fx
+        $settings['VICTORY_FIDELITYFX_DIR'] = $fxDir
         $settings['VICTORY_FRAMEGEN_X'] = "$FrameGenX"
         if ($FgType -eq 'fsr') { $settings.Remove('VICTORY_FRAMEGEN') }
     } else {
-        Say "No AMD FidelityFX files in ${fx}: frame generation stays off." Yellow
+        Say 'No AMD FidelityFX files: frame generation stays off. start.cmd D, or' Yellow
+        Say 'scripts\get-amd-fsr.ps1, gets them.' Yellow
         $fgOn = $false
     }
 }
@@ -428,6 +514,19 @@ if ($FacesFix -and $settings.Contains('VICTORY_LEAVE_OUT')) {
 if ($Hooks) {
     $settings['VICTORY_GPU_ONLY'] = '1'
     $settings['VICTORY_KNOWN_WRITES'] = '1'
+}
+
+# --- controllers ------------------------------------------------------------
+
+# Xbox pads come from XInput by themselves. PlayStation pads (DualSense,
+# DualSense Edge, DualShock 4) are read from HID beside XInput's slots with
+# VICTORY_DUALSENSE=1; `off` turns every pad away. None of this touches
+# keyboard play: a pad is a device of its own, and the keyboard only stands in
+# while no pad is connected.
+switch ($Pad) {
+    { $_ -in 'playstation', 'ps', 'both' } { $settings['VICTORY_DUALSENSE'] = '1' }
+    'off'       { $settings['VICTORY_DUALSENSE'] = '0' }
+    'gameinput' { $settings['VICTORY_GAMEPAD_SHIM'] = '1' }
 }
 
 # --- overrides --------------------------------------------------------------
@@ -463,6 +562,7 @@ Say "  game        $gameDir"
 Say "  preset      $Preset, $Console, resolution $Res"
 Say "  upscaling   DLSS $dlssMode, frame generation $fgText"
 Say "  hooks       $(if ($Hooks) { 'on' } else { 'off' }), ray tracing $(if ($RayTracing) { 'on' } else { 'off' })"
+Say "  pads        $Pad (XInput always; PlayStation and other HID pads with -Pad playstation)"
 Say "  cache       $Cache"
 Say "  saves       $Data"
 Say ("  switches    {0} set" -f $settings.Count)
@@ -512,6 +612,27 @@ if ($wanted) {
     }
 }
 
+# Asked for by name: every shader, and every known pipeline. Each is resumable
+# and goes on where it was stopped, whatever the automatic preparation above
+# decided.
+if ($Shaders -and $gameDir) {
+    $startedShaders = Get-Date
+    Say 'Translating every shader into the cache (resumable)...' Cyan
+    & $victory shaders $gameDir
+    if ($LASTEXITCODE -eq 0) {
+        Say ('Shaders done in {0:N1} min.' -f ((Get-Date) - $startedShaders).TotalMinutes) Green
+    } else {
+        Say ('Shaders ended with code {0}; the game starts anyway.' -f $LASTEXITCODE) Yellow
+    }
+}
+if ($AllPipelines) {
+    Say 'Building every known pipeline (resumable; a pipeline that ended a process stays out until' Cyan
+    Say 'the translator, the driver or the card changes)...' Cyan
+    & $victory warm
+    if ($LASTEXITCODE -eq 0) { Say 'Pipelines done.' Green }
+    else { Say ('Pipelines ended with code {0}; the game starts anyway.' -f $LASTEXITCODE) Yellow }
+}
+
 if ($OnlyPrewarm) { exit 0 }
 
 # --- start ------------------------------------------------------------------
@@ -522,7 +643,7 @@ $logPath = Join-Path $runsDir ("play-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHm
 
 $header = @(
     "# victory-scarlett-3070 launcher",
-    "# preset=$Preset console=$Console res=$Res dlss=$dlssMode framegen=$fgText build=$Build",
+    "# preset=$Preset console=$Console res=$Res dlss=$dlssMode framegen=$fgText build=$Build pad=$Pad",
     "# game=$gameDir",
     "# victory=$victory",
     "# switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')
