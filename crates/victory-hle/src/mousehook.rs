@@ -701,13 +701,33 @@ pub fn vehicle_seat() -> VehicleSeat {
     seat
 }
 
-/// Installs the native mouse camera hook if `VICTORY_NATIVE_MOUSE != "0"`.
+/// Verifies the title build and stores its base for the vehicle-seat detection,
+/// then installs the native mouse camera hook if `VICTORY_MNK=1` and
+/// `VICTORY_NATIVE_MOUSE != "0"`.
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
+    // The vehicle-seat detection reads the title's memory through `BASE`, so it is
+    // set as soon as the build is verified — whether or not the mouse hook is on
+    // (without this, MOUSE AND KEYBOARD off left the seat at `None` for ever, and
+    // the keyboard could only drive through the raw trigger keys). The same
+    // prologue the hook checks stands in for a build check.
+    // SAFETY: reads the hook site's prologue inside the mapped image.
+    let prologue = unsafe { bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len()) };
+    if prologue == LOOK_PULL_PROLOGUE.to_vec() {
+        BASE.store(base, Ordering::Release);
+    } else {
+        tracing::warn!(
+            found = ?prologue,
+            "title base not trusted for vehicle seat detection: prologue at 0x140e4e3d0 differs (another title/build?)"
+        );
+    }
     if !gameinput::native_mouse_enabled() {
-        tracing::info!("native mouse aiming disabled (VICTORY_NATIVE_MOUSE=0)");
+        tracing::info!(
+            seat_detection = BASE.load(Ordering::Acquire) != 0,
+            "native mouse aiming off (VICTORY_MNK unset or VICTORY_NATIVE_MOUSE=0); vehicle seat detection stays on"
+        );
         return;
     }
     let stub = match callhook::after_stub(look_returned) {
